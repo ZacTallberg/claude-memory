@@ -16,7 +16,7 @@ The engine is more than this repo. On a configured machine the install consists 
 | code + config | `<repo>` (this repo) | `git clone` |
 | venv + package | `<repo>/.venv` | step 2 |
 | derived DB (chunks, facts, injections, metrics, promotion queue, anti-memory) | `<repo>/data/claudemem.db` | copied from old machine, or rebuilt |
-| embedding model cache | `<repo>/.fastembed_cache/` | auto-downloaded on first embed (~130 MB, needs internet once) |
+| embedding + reranker models | `<repo>/models/` (`bge-small-en-v1.5-onnx-q` ~65 MB, `ms-marco-MiniLM-L-6-v2` ~88 MB) | pinned by `claudemem.providers.model_cache_dir()`; `FASTEMBED_CACHE_PATH` overrides. Copied from another machine's `models/`, or downloaded once on first embed. Before 2026-09-23 the code set no path, so FastEmbed used `%TEMP%\fastembed_cache`, which cleanup can empty (this table used to claim `.fastembed_cache/`, a directory nothing wrote) |
 | canonical curated notes (**the source of truth**) | `~/.agent-memory/notes/*.md` and `~/.agent-memory/notes/<project>/*.md` | copied from old machine |
 | legacy curated notes (compatible input) | `~/.claude/projects/<store>/memory/*.md` | copied during migration until consolidated |
 | raw transcripts (optional reindex source) | `~/.claude/projects/<store>/*.jsonl` | copied only if you want transcript-derived recall rebuilt from source |
@@ -33,6 +33,8 @@ WSL2 + Docker are needed **only** if you re-enable the optional ParadeDB backend
 default is sqlite and needs neither.
 
 ## 2. Clone + install
+
+Clone the repository (or your own fork of it):
 
 ```powershell
 git clone https://github.com/ZacTallberg/claude-memory.git C:\code\claude-memory
@@ -157,7 +159,10 @@ A port is **not done** until that end-to-end chain is seen working. Port-open is
 - **`PYTHONUTF8=1` is required** on Windows — always run via `mem.cmd` / `mem.ps1`, which set it.
 - **Changing the embedding model or `dim` requires `mem index --full`** — mixed-dim vectors search
   wrong, silently. 44k chunks re-embed in hours on CPU; schedule it.
-- **First embed needs internet** to populate `.fastembed_cache/`; after that it is fully offline.
+- **First embed needs internet** to populate `<repo>/models/` unless you copy that directory from a
+  machine that has it (it is plain files); after that it is fully offline. An old install keeps its
+  models under `%TEMP%\fastembed_cache`: move the `models--*` folders into `<repo>/models/` rather
+  than downloading again.
 - **The dashboard opens a browser by default** — the supervisor uses `--no-browser`; do the same in
   any script.
 - Backup floor: once ported, the DB is the only copy of old-transcript memory — put

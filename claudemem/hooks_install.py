@@ -5,10 +5,10 @@ the shell-form command).
 """
 from __future__ import annotations
 
-import json
-import shutil
+import copy
 from pathlib import Path
 
+from . import settings_io
 from .config import ROOT
 
 SETTINGS = Path.home() / ".claude" / "settings.json"
@@ -62,19 +62,12 @@ def _desired() -> dict:
 
 
 def _load() -> dict:
-    if SETTINGS.exists():
-        try:
-            return json.loads(SETTINGS.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    # utf-8-sig and FAIL CLOSED: an unparseable settings.json is refused, never treated as {}.
+    return settings_io.load(SETTINGS)
 
 
-def _save(data: dict) -> None:
-    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    if SETTINGS.exists():
-        shutil.copy2(SETTINGS, SETTINGS.with_suffix(".json.bak"))
-    SETTINGS.write_text(json.dumps(data, indent=2), encoding="utf-8")
+def _save(data: dict, before: dict) -> None:
+    settings_io.save(SETTINGS, data, before=before, is_ours=_is_ours)
 
 
 def install() -> str:
@@ -95,23 +88,25 @@ def install() -> str:
             f"(corp group policy), move this clone + venv under an approved path "
             f"(e.g. C:\\code) and re-run.") from exc
     data = _load()
+    before = copy.deepcopy(data)
     hooks = data.setdefault("hooks", {})
     desired = _desired()
     for event, entries in desired.items():
         existing = [e for e in hooks.get(event, []) if not _is_ours(e)]  # drop our stale ones
         hooks[event] = existing + entries
-    _save(data)
+    _save(data, before)
     return f"installed hooks into {SETTINGS}"
 
 
 def uninstall() -> str:
     data = _load()
+    before = copy.deepcopy(data)
     hooks = data.get("hooks", {})
     for event in list(hooks.keys()):
         hooks[event] = [e for e in hooks[event] if not _is_ours(e)]
         if not hooks[event]:
             del hooks[event]
-    _save(data)
+    _save(data, before)
     return f"removed our hooks from {SETTINGS}"
 
 

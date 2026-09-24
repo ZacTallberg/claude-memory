@@ -55,6 +55,39 @@ def _fts_query(text: str) -> str:
     return " OR ".join(f'"{t}"' for t in terms)
 
 
+# The change log keeps this many recent chunk-vector writes. A snapshot older than that (a
+# process asleep across a full reindex) reloads fully, which is correct, just slower.
+_VECTOR_LOG_KEEP = 400_000
+# Above this many logged writes since the snapshot, one full read is cheaper than row lookups
+# (vec0 rowid lookups measured ~0.4 ms each against a 2.5 s full read of 110k rows).
+_VECTOR_DELTA_MAX = 3000
+
+
+class _VectorSnapshot:
+    """An immutable published view: sorted ids, their vectors, squared norms, each row's chunk
+    kind as a small integer code (``vocab`` maps kind -> code), and the DB state (revision, log
+    head, row count) it is exact for."""
+    __slots__ = ("ids", "matrix", "norms", "kinds", "vocab", "state")
+
+    def __init__(self, ids, matrix, norms, kinds, vocab, state):
+        self.ids, self.matrix, self.norms = ids, matrix, norms
+        self.kinds, self.vocab, self.state = kinds, vocab, state
+
+    def kind_mask(self, kinds, exclude_kinds):
+        """Rows eligible under kinds/exclude_kinds, or None when every row is."""
+        import numpy as np
+        mask = None
+        if kinds:
+            codes = [self.vocab[k] for k in kinds if k in self.vocab]
+            mask = np.isin(self.kinds, np.asarray(codes, dtype=np.int16))
+        if exclude_kinds:
+            codes = [self.vocab[k] for k in exclude_kinds if k in self.vocab]
+            if codes:
+                drop = np.isin(self.kinds, np.asarray(codes, dtype=np.int16))
+                mask = ~drop if mask is None else (mask & ~drop)
+        return mask
+
+
 class SqliteStore(Store):
     name = "sqlite"
 
@@ -72,11 +105,10 @@ class SqliteStore(Store):
         # snapshot for chunk search; writes update it incrementally and a DB revision detects writes
         # made by another process. Facts remain tiny and use sqlite-vec directly.
         self._vector_cache_lock = threading.RLock()
-        self._chunk_vector_ids = None
-        self._chunk_vector_matrix = None
-        self._chunk_vector_norms = None
-        self._chunk_vector_positions: dict[int, int] = {}
-        self._chunk_vector_revision: str | None = None
+        # The published snapshot: an immutable _VectorSnapshot, replaced whole (never mutated), so
+        # a reader holding the old one is never torn. One thread at a time rebuilds it.
+        self._vector_snapshot: _VectorSnapshot | None = None
+        self._vector_sync_lock = threading.Lock()
 
     @contextmanager
     def _locked(self):
@@ -185,7 +217,17 @@ class SqliteStore(Store):
                 CREATE TABLE IF NOT EXISTS anti_memory(id INTEGER PRIMARY KEY, ts TEXT DEFAULT (datetime('now')),
                     key TEXT, reason TEXT, chunk_id INTEGER);
                 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
+                -- Distilled observations: one row per durable thing a finished session taught,
+                -- written once by the observer. This is the layer recall should prefer -- raw
+                -- chunks are the conversation, these are its conclusions.
+                CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY,
+                    ts TEXT DEFAULT (datetime('now')), session_id TEXT, project TEXT,
+                    occurred_on TEXT, text TEXT, kind TEXT, importance INTEGER DEFAULT 1,
+                    source_chunk_ids TEXT DEFAULT '[]', model TEXT, meta TEXT DEFAULT '{}',
+                    superseded_by INTEGER);
+                CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(text, tokenize='porter');
                 CREATE INDEX IF NOT EXISTS chunks_session ON chunks(session_id);
+                CREATE INDEX IF NOT EXISTS observations_session ON observations(session_id);
                 CREATE INDEX IF NOT EXISTS memory_feedback_request ON memory_feedback(request_id);
             """)
             # Additive migrations for databases created before typed temporal graph metadata.
@@ -196,6 +238,12 @@ class SqliteStore(Store):
             if self._vec:
                 c.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(embedding float[{self.dim}]);")
                 c.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS facts_vec USING vec0(embedding float[{self.dim}]);")
+                c.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS observations_vec USING vec0(embedding float[{self.dim}]);")
+                # Append-only record of every chunk-vector write, so a process holding a warm
+                # snapshot can apply exactly what changed instead of re-reading every vector.
+                c.execute("""CREATE TABLE IF NOT EXISTS chunks_vec_log(
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL,
+                    op TEXT NOT NULL CHECK(op IN ('put','del')))""")
             c.commit()
 
     def health(self) -> dict:
@@ -211,6 +259,16 @@ class SqliteStore(Store):
             r = self._conn.execute("SELECT id,bytes_indexed,mtime,session_id,project FROM sources WHERE path=?",
                                    (path,)).fetchone()
             return dict(r) if r else None
+
+    def get_source_meta(self, path: str) -> dict | None:
+        with self._locked():
+            r = self._conn.execute("SELECT meta FROM sources WHERE path=?", (path,)).fetchone()
+        if not r:
+            return None
+        try:
+            return json.loads(r[0] or "{}")
+        except (TypeError, ValueError):
+            return {}
 
     def upsert_source(self, *, path, kind, project, session_id, bytes_indexed, mtime, meta=None) -> int:
         with self._locked():
@@ -259,11 +317,8 @@ class SqliteStore(Store):
                 self._conn.execute("DELETE FROM chunks_vec WHERE rowid=?", (cid,))
                 self._conn.execute("INSERT INTO chunks_vec(rowid,embedding) VALUES (?,?)",
                                    (cid, sqlite_vec.serialize_float32(vec)))
-            self._conn.execute("""INSERT INTO kv(key,value) VALUES ('chunks_vec:revision',?)
-                                  ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-                               (json.dumps({"revision": revision}),))
+            self._log_vector_changes(self._conn, [cid for cid, _vec in rows], "put", revision)
             self._conn.commit()
-        self._update_chunk_vector_cache(rows, revision)
 
     def chunks_missing_embeddings(self, limit: int) -> list[Chunk]:
         if not self._vec:
@@ -272,6 +327,97 @@ class SqliteStore(Store):
             rows = self._conn.execute("""SELECT * FROM chunks WHERE id NOT IN
                     (SELECT rowid FROM chunks_vec) ORDER BY id LIMIT ?""", (limit,)).fetchall()
             return [self._row_to_chunk(r) for r in rows]
+
+    # ---- distilled observations ----
+    def add_observation(self, *, session_id: str, project: str, occurred_on: str, text: str,
+                        kind: str, importance: int, source_chunk_ids: list[int],
+                        model: str, embedding: list[float] | None = None) -> int:
+        with self._locked():
+            cur = self._conn.execute(
+                """INSERT INTO observations(session_id, project, occurred_on, text, kind,
+                       importance, source_chunk_ids, model)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (session_id, project, occurred_on, text, kind, int(importance),
+                 json.dumps(list(source_chunk_ids or [])), model))
+            oid = int(cur.lastrowid)
+            self._conn.execute("INSERT INTO observations_fts(rowid, text) VALUES (?,?)", (oid, text))
+            if embedding is not None and self._vec:
+                import sqlite_vec
+                self._conn.execute("INSERT INTO observations_vec(rowid, embedding) VALUES (?,?)",
+                                   (oid, sqlite_vec.serialize_float32(embedding)))
+            self._conn.commit()
+            return oid
+
+    def recent_sessions(self, *, limit: int = 50, min_chunks: int = 4) -> list[str]:
+        """Session ids newest-first, skipping ones too thin to have taught anything."""
+        try:
+            with self._locked():
+                rows = self._conn.execute(
+                    """SELECT session_id, COUNT(*) n, MAX(ts) last_ts FROM chunks
+                       WHERE session_id IS NOT NULL AND session_id <> ''
+                       GROUP BY session_id HAVING n >= ?
+                       ORDER BY last_ts DESC LIMIT ?""", (int(min_chunks), int(limit))).fetchall()
+            return [r[0] for r in rows]
+        except Exception:
+            return []
+
+    def observed_session_ids(self) -> set[str]:
+        """Sessions already distilled — the observer must never pay to redo one."""
+        try:
+            with self._locked():
+                return {r[0] for r in self._conn.execute(
+                    "SELECT DISTINCT session_id FROM observations WHERE session_id IS NOT NULL")}
+        except Exception:
+            return set()
+
+    def search_observations(self, query: str, k: int, *,
+                            qvec: list[float] | None = None) -> list[dict]:
+        """Keyword + vector over observations, fused by reciprocal rank."""
+        scores: dict[int, float] = {}
+        try:
+            with self._locked():
+                expr = _fts_query(query)
+                if expr:
+                    rows = self._conn.execute(
+                        "SELECT rowid FROM observations_fts WHERE observations_fts MATCH ? "
+                        "ORDER BY bm25(observations_fts) LIMIT ?", (expr, k * 4)).fetchall()
+                    for rank, (rid,) in enumerate(rows):
+                        scores[rid] = scores.get(rid, 0.0) + 1.0 / (60 + rank + 1)
+                if qvec is not None and self._vec:
+                    import sqlite_vec
+                    rows = self._conn.execute(
+                        "SELECT rowid FROM observations_vec WHERE embedding MATCH ? "
+                        "ORDER BY distance LIMIT ?",
+                        (sqlite_vec.serialize_float32(qvec), k * 4)).fetchall()
+                    for rank, (rid,) in enumerate(rows):
+                        scores[rid] = scores.get(rid, 0.0) + 1.0 / (60 + rank + 1)
+                if not scores:
+                    return []
+                ranked = sorted(scores, key=lambda r: -scores[r])[:k]
+                placeholders = ",".join("?" * len(ranked))
+                rows = self._conn.execute(
+                    f"""SELECT id, session_id, project, occurred_on, text, kind, importance
+                        FROM observations WHERE id IN ({placeholders}) AND superseded_by IS NULL""",
+                    ranked).fetchall()
+        except Exception:
+            return []
+        by_id = {r[0]: r for r in rows}
+        out = []
+        for rid in ranked:
+            r = by_id.get(rid)
+            if not r:
+                continue
+            out.append({"id": r[0], "session_id": r[1], "project": r[2], "occurred_on": r[3],
+                        "text": r[4], "kind": r[5], "importance": r[6],
+                        "score": round(scores[rid], 6)})
+        return out
+
+    def count_observations(self) -> int:
+        try:
+            with self._locked():
+                return int(self._conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0])
+        except Exception:
+            return 0
 
     def list_source_paths(self) -> list[str]:
         """Every indexed source path, so callers can reconcile the index against current scope."""
@@ -283,7 +429,6 @@ class SqliteStore(Store):
 
     def delete_source(self, path: str) -> None:
         removed: list[int] = []
-        revision: str | None = None
         with self._locked():
             r = self._conn.execute("SELECT id FROM sources WHERE path=?", (path,)).fetchone()
             if r:
@@ -297,15 +442,17 @@ class SqliteStore(Store):
                 self._conn.execute("DELETE FROM chunks WHERE source_id=?", (sid,))
                 self._conn.execute("DELETE FROM sources WHERE id=?", (sid,))
                 revision = f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}"
-                self._conn.execute("""INSERT INTO kv(key,value) VALUES ('chunks_vec:revision',?)
-                                      ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-                                   (json.dumps({"revision": revision}),))
+                if self._vec and removed:
+                    self._log_vector_changes(self._conn, removed, "del", revision)
+                else:
+                    self._conn.execute("""INSERT INTO kv(key,value) VALUES ('chunks_vec:revision',?)
+                                          ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                                       (json.dumps({"revision": revision}),))
                 self._conn.commit()
-        if removed and revision:
-            self._remove_chunk_vectors_from_cache(removed, revision)
 
     # ---- retrieval ----
-    def _filter_ids(self, conn: sqlite3.Connection, ids: list[int], exclude_session, kinds) -> set[int]:
+    def _filter_ids(self, conn: sqlite3.Connection, ids: list[int], exclude_session, kinds,
+                    exclude_kinds=None) -> set[int]:
         if not ids:
             return set()
         ph = ",".join("?" * len(ids))
@@ -317,38 +464,64 @@ class SqliteStore(Store):
         if kinds:
             q += f" AND kind IN ({','.join('?' * len(kinds))})"
             params.extend(kinds)
+        if exclude_kinds:
+            q += f" AND kind NOT IN ({','.join('?' * len(exclude_kinds))})"
+            params.extend(exclude_kinds)
         return {r["id"] for r in conn.execute(q, params)}
 
-    def search_bm25(self, query, k, *, exclude_session=None, kinds=None) -> list[Candidate]:
+    def search_bm25(self, query, k, *, exclude_session=None, kinds=None, exclude_kinds=None) -> list[Candidate]:
         expr = _fts_query(query)
         if not expr:
             return []
         conn = self._read_conn()
-        rows = conn.execute(
-            "SELECT rowid, bm25(chunks_fts) AS r FROM chunks_fts WHERE chunks_fts MATCH ? "
-            "ORDER BY r LIMIT ?", (expr, k * 4)).fetchall()
-        ok = self._filter_ids(conn, [r["rowid"] for r in rows], exclude_session, kinds)
-        out, rank = [], 0
-        for r in rows:
-            if r["rowid"] in ok:
-                rank += 1
-                out.append(Candidate(chunk_id=r["rowid"], rank=rank, score=-float(r["r"])))
-                if rank >= k:
-                    break
-        return out
+        # Widen the window until k ELIGIBLE rows are found or the matches run out. Filtering one
+        # fixed top-k*4 starved any minority kind: feed records are ~2.6% of the corpus and a
+        # kinds=("feed",) search came back with 1 of 8 requested (measured 2026-09-23). Putting
+        # the filter in the SQL (a JOIN on chunks) was correct but cost FTS5 its ordered-limit
+        # path: 924 ms median vs 103 ms on the live store. The common recall shape (exclude the
+        # 2.6%) finishes in the first window, so the prompt path keeps the fast query.
+        filtered = bool(exclude_session or kinds or exclude_kinds)
+        limit = k * 4
+        while True:
+            rows = conn.execute(
+                "SELECT rowid, bm25(chunks_fts) AS r FROM chunks_fts WHERE chunks_fts MATCH ? "
+                "ORDER BY r LIMIT ?", (expr, limit)).fetchall()
+            ok = (self._filter_ids(conn, [r["rowid"] for r in rows], exclude_session, kinds,
+                                   exclude_kinds) if filtered else {r["rowid"] for r in rows})
+            out, rank = [], 0
+            for r in rows:
+                if r["rowid"] in ok:
+                    rank += 1
+                    out.append(Candidate(chunk_id=r["rowid"], rank=rank, score=-float(r["r"])))
+                    if rank >= k:
+                        break
+            if len(out) >= k or len(rows) < limit:
+                return out
+            limit *= 4
 
-    def search_vector(self, qvec, k, *, exclude_session=None, kinds=None) -> list[Candidate]:
+    def search_vector(self, qvec, k, *, exclude_session=None, kinds=None, exclude_kinds=None) -> list[Candidate]:
         if not qvec or not self._vec:
             return []
         conn = self._read_conn()
         try:
             import numpy as np
-            ids, matrix, norms = self._chunk_vector_snapshot(conn)
+            snap = self._chunk_vector_snapshot(conn)
+            ids, matrix, norms = snap.ids, snap.matrix, snap.norms
             if not len(ids):
                 return []
             query = np.asarray(qvec, dtype=np.float32)
             distance_sq = np.maximum(0.0, norms + float(query @ query) - 2.0 * (matrix @ query))
-            candidate_k = min(len(ids), max(k * 4, k))
+            # Kind filtering happens BEFORE the top-k. Taking the global top k*4 and filtering
+            # after returned 0 of 8 for a feed-only search on real prompts (feed = 2.3% of the
+            # rows, 2026-09-23): the eligible rows were simply never in the global top-32.
+            mask = snap.kind_mask(kinds, exclude_kinds)
+            eligible = len(ids)
+            if mask is not None:
+                eligible = int(mask.sum())
+                if not eligible:
+                    return []
+                distance_sq = np.where(mask, distance_sq, np.inf)
+            candidate_k = min(eligible, max(k * 4, k))
             if candidate_k < len(ids):
                 selected = np.argpartition(distance_sq, candidate_k - 1)[:candidate_k]
                 selected = selected[np.argsort(distance_sq[selected], kind="stable")]
@@ -359,8 +532,8 @@ class SqliteStore(Store):
             # The snapshot is an optimization, never the availability boundary. Preserve exact
             # sqlite-vec behavior if allocation, revision loading, or NumPy fails.
             log.warning("warm chunk-vector snapshot unavailable; using sqlite-vec: %s", exc)
-            return self._search_vector_sqlite(qvec, k, exclude_session=exclude_session, kinds=kinds)
-        ok = self._filter_ids(conn, [rowid for rowid, _distance in rows], exclude_session, kinds)
+            return self._search_vector_sqlite(qvec, k, exclude_session=exclude_session, kinds=kinds, exclude_kinds=exclude_kinds)
+        ok = self._filter_ids(conn, [rowid for rowid, _distance in rows], exclude_session, kinds, exclude_kinds)
         out, rank = [], 0
         for rowid, distance in rows:
             if rowid in ok:
@@ -370,14 +543,25 @@ class SqliteStore(Store):
                     break
         return out
 
-    def _search_vector_sqlite(self, qvec, k, *, exclude_session=None, kinds=None) -> list[Candidate]:
+    def _search_vector_sqlite(self, qvec, k, *, exclude_session=None, kinds=None,
+                              exclude_kinds=None) -> list[Candidate]:
         import sqlite_vec
         conn = self._read_conn()
-        rows = conn.execute(
-            "SELECT rowid,distance FROM chunks_vec WHERE embedding MATCH ? "
-            "ORDER BY distance LIMIT ?",
-            (sqlite_vec.serialize_float32(qvec), k * 4)).fetchall()
-        ok = self._filter_ids(conn, [row["rowid"] for row in rows], exclude_session, kinds)
+        # vec0 cannot filter by chunk kind inside the scan, so widen the fetch (k*4, k*64, then
+        # every row) until k rows survive the filters or there are no more rows to fetch.
+        total = None
+        for limit in (k * 4, k * 64, None):
+            if limit is None:
+                total = conn.execute("SELECT count(*) FROM chunks_vec_rowids").fetchone()[0]
+                limit = max(int(total or 0), k)
+            rows = conn.execute(
+                "SELECT rowid,distance FROM chunks_vec WHERE embedding MATCH ? "
+                "ORDER BY distance LIMIT ?",
+                (sqlite_vec.serialize_float32(qvec), limit)).fetchall()
+            ok = self._filter_ids(conn, [row["rowid"] for row in rows], exclude_session, kinds,
+                                  exclude_kinds)
+            if len(ok) >= k or len(rows) < limit or total is not None:
+                break
         out: list[Candidate] = []
         for row in rows:
             if row["rowid"] not in ok:
@@ -398,81 +582,188 @@ class SqliteStore(Store):
         except (TypeError, json.JSONDecodeError, AttributeError):
             return str(row["value"] or "initial")
 
-    def _chunk_vector_snapshot(self, conn: sqlite3.Connection):
-        """Return an exact, process-warm vector snapshot consistent with a DB revision."""
-        import numpy as np
-        revision = self._read_chunk_vector_revision(conn)
-        with self._vector_cache_lock:
-            if (self._chunk_vector_matrix is not None
-                    and self._chunk_vector_revision == revision):
-                return self._chunk_vector_ids, self._chunk_vector_matrix, self._chunk_vector_norms
-            # Read revision and vectors in one WAL snapshot. If an external writer commits just
-            # afterward, its revision is observed and reloaded on the next query.
-            conn.execute("BEGIN")
-            try:
-                revision = self._read_chunk_vector_revision(conn)
-                rows = conn.execute("SELECT rowid,embedding FROM chunks_vec ORDER BY rowid").fetchall()
-            finally:
-                conn.execute("COMMIT")
-            ids = np.asarray([row["rowid"] for row in rows], dtype=np.int64)
-            if rows:
-                blob = b"".join(row["embedding"] for row in rows)
-                matrix = np.frombuffer(blob, dtype=np.float32).reshape(len(rows), self.dim).copy()
-                norms = np.einsum("ij,ij->i", matrix, matrix)
-            else:
-                matrix = np.empty((0, self.dim), dtype=np.float32)
-                norms = np.empty(0, dtype=np.float32)
-            self._chunk_vector_ids = ids
-            self._chunk_vector_matrix = matrix
-            self._chunk_vector_norms = norms
-            self._chunk_vector_positions = {int(item_id): index
-                                            for index, item_id in enumerate(ids)}
-            self._chunk_vector_revision = revision
-            log.info("warm chunk-vector snapshot loaded rows=%d dim=%d", len(ids), self.dim)
-            return ids, matrix, norms
+    @staticmethod
+    def _log_vector_changes(conn: sqlite3.Connection, ids, op: str, revision: str) -> None:
+        """Record chunk-vector writes in the same transaction as the writes themselves.
 
-    def _update_chunk_vector_cache(self, rows: list[tuple[int, list[float]]], revision: str) -> None:
+        The revision JSON carries the log head, so a reader can tell a logged write (apply the
+        delta) from a write by code that does not log (re-read everything). The log keeps the
+        last _VECTOR_LOG_KEEP entries; a snapshot older than that falls back to a full reload.
+        """
+        conn.executemany("INSERT INTO chunks_vec_log(chunk_id,op) VALUES (?,?)",
+                         [(int(cid), op) for cid in ids])
+        head = conn.execute("SELECT max(seq) FROM chunks_vec_log").fetchone()[0]
+        conn.execute("""INSERT INTO kv(key,value) VALUES ('chunks_vec:revision',?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                     (json.dumps({"revision": revision, "seq": head}),))
+        if head and head % 1000 < len(ids):
+            conn.execute("DELETE FROM chunks_vec_log WHERE seq <= ?", (head - _VECTOR_LOG_KEEP,))
+
+    @staticmethod
+    def _vector_state(conn: sqlite3.Connection) -> tuple:
+        """(revision, log head, vector count): cheap (kv row, PK max, shadow-table count)."""
+        revision = SqliteStore._read_chunk_vector_revision(conn)
+        try:
+            head = int(conn.execute("SELECT coalesce(max(seq), 0) FROM chunks_vec_log")
+                       .fetchone()[0])
+        except sqlite3.OperationalError:
+            head = None  # an un-migrated database: no log, so every change is a full reload
+        try:
+            count = conn.execute("SELECT count(*) FROM chunks_vec_rowids").fetchone()[0]
+        except sqlite3.OperationalError:
+            count = conn.execute("SELECT count(*) FROM chunks_vec").fetchone()[0]
+        return revision, head, int(count or 0)
+
+    def _chunk_vector_snapshot(self, conn: sqlite3.Connection) -> "_VectorSnapshot":
+        """Return a process-warm, exact vector snapshot (ids, vectors, norms, kinds as ONE
+        immutable object, so a concurrent swap can never pair one version's ids with another's
+        kinds), kept current INCREMENTALLY.
+
+        Until 2026-09-23 any write by another process (the detached `mem index` every SessionEnd
+        and PreCompact starts, a feed sync) made the next query re-read every vector -- 109,763
+        rows in 2.51 s -- while holding the cache lock, so every concurrent prompt waited behind
+        it. Now a changed state is caught up from chunks_vec_log (only the rows written or
+        deleted since this snapshot), the new arrays are built outside any lock that readers
+        take, and the finished snapshot is swapped in. While one thread catches up, other
+        queries use the previous snapshot: at most one write behind, never blocked. Only the
+        first load of a process blocks.
+
+        Falls back to a full reload whenever the log cannot account for the change: no log
+        yet, a snapshot older than the log's retained window, a revision written by code that
+        does not log, a delta larger than _VECTOR_DELTA_MAX, or a row count that does not match
+        after the delta (a writer outside the log, such as a direct DELETE).
+        """
+        snap = self._vector_snapshot
+        if snap is not None and snap.state == self._vector_state(conn):
+            return snap
+        if snap is not None:
+            if not self._vector_sync_lock.acquire(blocking=False):
+                return snap   # another thread is catching up
+        else:
+            self._vector_sync_lock.acquire()
+        try:
+            current = self._vector_snapshot
+            if current is not snap and current is not None:
+                snap = current            # someone else finished while we waited
+                if snap.state == self._vector_state(conn):
+                    return snap
+            fresh = self._sync_vector_snapshot(conn, snap)
+            with self._vector_cache_lock:
+                self._vector_snapshot = fresh
+            return fresh
+        finally:
+            self._vector_sync_lock.release()
+
+    def _sync_vector_snapshot(self, conn: sqlite3.Connection, snap):
         import numpy as np
-        with self._vector_cache_lock:
-            if self._chunk_vector_matrix is None:
-                return
-            additions: list[tuple[int, list[float]]] = []
-            for cid, vector in rows:
-                position = self._chunk_vector_positions.get(int(cid))
-                if position is None:
-                    additions.append((int(cid), vector))
+        t0 = time.time()
+        reason = "first load" if snap is None else ""
+        conn.execute("BEGIN")        # one WAL snapshot for the state, the log and the vectors
+        try:
+            state = self._vector_state(conn)
+            revision, head, count = state
+            changes: dict[int, str] = {}
+            if snap is not None:
+                prev_head = snap.state[1]
+                if head is None or prev_head is None:
+                    reason = "no change log"
+                elif head == prev_head:
+                    reason = "revision moved without a logged write (a writer that does not log)"
                 else:
-                    array = np.asarray(vector, dtype=np.float32)
-                    self._chunk_vector_matrix[position] = array
-                    self._chunk_vector_norms[position] = float(array @ array)
-            if additions:
-                add_ids = np.asarray([cid for cid, _vector in additions], dtype=np.int64)
-                add_matrix = np.asarray([vector for _cid, vector in additions], dtype=np.float32)
-                self._chunk_vector_ids = np.concatenate((self._chunk_vector_ids, add_ids))
-                self._chunk_vector_matrix = np.vstack((self._chunk_vector_matrix, add_matrix))
-                self._chunk_vector_norms = np.concatenate((
-                    self._chunk_vector_norms, np.einsum("ij,ij->i", add_matrix, add_matrix)))
-                order = np.argsort(self._chunk_vector_ids, kind="stable")
-                self._chunk_vector_ids = self._chunk_vector_ids[order]
-                self._chunk_vector_matrix = self._chunk_vector_matrix[order]
-                self._chunk_vector_norms = self._chunk_vector_norms[order]
-                self._chunk_vector_positions = {int(item_id): index for index, item_id
-                                                in enumerate(self._chunk_vector_ids)}
-            self._chunk_vector_revision = revision
+                    oldest = conn.execute("SELECT min(seq) FROM chunks_vec_log").fetchone()[0]
+                    if oldest is None or oldest > prev_head + 1:
+                        reason = "snapshot older than the retained change log"
+                    else:
+                        n = conn.execute("SELECT count(*) FROM chunks_vec_log WHERE seq > ?",
+                                         (prev_head,)).fetchone()[0]
+                        if n > max(_VECTOR_DELTA_MAX, len(snap.ids) // 20):
+                            reason = f"delta of {n} writes is larger than a reload"
+                        else:
+                            for cid, op in conn.execute(
+                                    "SELECT chunk_id, op FROM chunks_vec_log WHERE seq > ? "
+                                    "ORDER BY seq", (prev_head,)):
+                                changes[int(cid)] = op
+            if reason:
+                rows = conn.execute("SELECT rowid,embedding FROM chunks_vec ORDER BY rowid").fetchall()
+                kind_of = dict(conn.execute("SELECT id, coalesce(kind,'') FROM chunks").fetchall())
+            else:
+                puts = [cid for cid, op in changes.items() if op == "put"]
+                rows = []
+                kind_of = {}
+                for i in range(0, len(puts), 500):
+                    part = puts[i:i + 500]
+                    marks = ','.join('?' * len(part))
+                    rows.extend(conn.execute(
+                        f"SELECT rowid,embedding FROM chunks_vec WHERE rowid IN ({marks})",
+                        part).fetchall())
+                    kind_of.update(conn.execute(
+                        f"SELECT id, coalesce(kind,'') FROM chunks WHERE id IN ({marks})",
+                        part).fetchall())
+        finally:
+            conn.execute("COMMIT")
 
-    def _remove_chunk_vectors_from_cache(self, ids: list[int], revision: str) -> None:
-        import numpy as np
-        with self._vector_cache_lock:
-            if self._chunk_vector_matrix is None:
-                return
-            removed = {int(item_id) for item_id in ids}
-            keep = np.asarray([int(item_id) not in removed for item_id in self._chunk_vector_ids])
-            self._chunk_vector_ids = self._chunk_vector_ids[keep]
-            self._chunk_vector_matrix = self._chunk_vector_matrix[keep]
-            self._chunk_vector_norms = self._chunk_vector_norms[keep]
-            self._chunk_vector_positions = {int(item_id): index for index, item_id
-                                            in enumerate(self._chunk_vector_ids)}
-            self._chunk_vector_revision = revision
+        def arrays(rs):
+            ids = np.asarray([r["rowid"] for r in rs], dtype=np.int64)
+            if rs:
+                m = np.frombuffer(b"".join(r["embedding"] for r in rs),
+                                  dtype=np.float32).reshape(len(rs), self.dim).copy()
+            else:
+                m = np.empty((0, self.dim), dtype=np.float32)
+            return ids, m, np.einsum("ij,ij->i", m, m)
+
+        vocab = dict(snap.vocab) if (snap is not None and not reason) else {}
+
+        def codes(id_array):
+            out = np.empty(len(id_array), dtype=np.int16)
+            for i, cid in enumerate(id_array.tolist()):
+                kind = kind_of.get(int(cid), "")
+                code = vocab.get(kind)
+                if code is None:
+                    code = vocab[kind] = len(vocab)
+                out[i] = code
+            return out
+
+        if reason:
+            ids, matrix, norms = arrays(rows)
+            kinds = codes(ids)
+            order = np.argsort(ids, kind="stable")
+            fresh = _VectorSnapshot(ids[order], matrix[order], norms[order], kinds[order], vocab,
+                                    state)
+            log.info("chunk-vector snapshot FULL reload rows=%d in %d ms (%s)",
+                     len(ids), int((time.time() - t0) * 1000), reason)
+            return fresh
+        touched = np.asarray(list(changes), dtype=np.int64)
+        add_ids, add_matrix, add_norms = arrays(rows)
+        add_kinds = codes(add_ids)
+        # Positions of touched ids already in the (sorted) snapshot, found by binary search.
+        pos = np.searchsorted(snap.ids, touched)
+        pos = pos[(pos < len(snap.ids)) & (snap.ids[np.minimum(pos, len(snap.ids) - 1)] == touched)
+                  ] if len(snap.ids) else pos[:0]
+        if len(pos):
+            keep = np.ones(len(snap.ids), dtype=bool)
+            keep[pos] = False
+            ids = np.concatenate((snap.ids[keep], add_ids))
+            matrix = np.concatenate((snap.matrix[keep], add_matrix))
+            norms = np.concatenate((snap.norms[keep], add_norms))
+            kinds = np.concatenate((snap.kinds[keep], add_kinds))
+        else:
+            ids = np.concatenate((snap.ids, add_ids))
+            matrix = np.concatenate((snap.matrix, add_matrix))
+            norms = np.concatenate((snap.norms, add_norms))
+            kinds = np.concatenate((snap.kinds, add_kinds))
+        if len(add_ids) and np.any(np.diff(ids) <= 0):
+            order = np.argsort(ids, kind="stable")   # a re-put or out-of-order id: re-sort
+            ids, matrix, norms, kinds = ids[order], matrix[order], norms[order], kinds[order]
+        fresh = _VectorSnapshot(ids, matrix, norms, kinds, vocab, state)
+        if len(fresh.ids) != count:
+            # The log did not explain the table (a direct DELETE, an older writer): be exact.
+            log.warning("chunk-vector delta left %d rows but the table has %d; reloading fully",
+                        len(fresh.ids), count)
+            return self._sync_vector_snapshot(conn, None)
+        log.info("chunk-vector snapshot synced +%d put / -%d del in %d ms (log %s->%s, rows=%d)",
+                 len(add_ids), len(changes) - len(add_ids), int((time.time() - t0) * 1000),
+                 snap.state[1], head, len(fresh.ids))
+        return fresh
 
     @staticmethod
     def _row_to_chunk(r) -> Chunk:

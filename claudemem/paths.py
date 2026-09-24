@@ -72,13 +72,47 @@ def friendly_project(encoded_dir_name: str) -> str:
 
 
 def project_from_cwd(cwd: str | None) -> str | None:
-    """Best-effort project label for visibility checks on live prompt delivery."""
+    """Best-effort project label for visibility checks on live prompt delivery.
+
+    Kept as the DIRECTORY LEAF for backward compatibility: notes written before subjects existed
+    carry this spelling in their ``project`` field. New scoping decisions should use
+    ``project_identity`` instead, which accepts this label *and* the canonical subject.
+    """
     if not cwd:
         return None
     try:
         return Path(cwd).resolve().name or None
     except Exception:
         return Path(str(cwd)).name or None
+
+
+def project_identity(cwd: str | None) -> set[str]:
+    """Every label that legitimately names this working directory's subject, casefolded.
+
+    A worktree and its main checkout are ONE subject, so both must accept the other's notes. The
+    directory leaf stays in the set because notes authored before subjects existed were labelled
+    that way, and a correctness fix that silently orphans existing notes is not a fix.
+
+    An UNRESOLVED subject contributes only its own leaf: without an origin remote we cannot prove
+    two directories are one project, so we must not widen delivery on a guess.
+    """
+    from .subject import resolve_subject
+
+    out: set[str] = set()
+    leaf = project_from_cwd(cwd)
+    if leaf:
+        out.add(leaf.casefold())
+    subject = resolve_subject(cwd)
+    if subject.resolved:
+        out.add(subject.key.casefold())
+        out.add(subject.scoped_key.casefold())
+        # The repository's own leaf, so `budget-app` still matches from a worktree.
+        tail = subject.key.rsplit("/", 1)[-1]
+        if tail:
+            out.add(tail.casefold())
+        if subject.app:
+            out.add(subject.app.casefold())
+    return {label for label in out if label}
 
 
 @dataclass(frozen=True)

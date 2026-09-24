@@ -61,6 +61,14 @@ class EmbeddingsCfg:
     # (measured 2026-08-13: rerank of 30 candidates 1462ms at the default vs 478ms at 4 threads,
     # and embedding one query 76ms vs 8ms). 0 keeps ORT's default.
     threads: int
+    # provider="onnx" only (providers/local_onnx.py): the graph file inside the model directory,
+    # and the token ceiling a document is truncated to before inference.
+    onnx_file: str = "onnx/model.onnx"
+    max_length: int = 512
+    # "graph" reads the export's own sentence_embedding output (required for models whose
+    # pipeline has heads, e.g. EmbeddingGemma); "cls" / "mean" pool last_hidden_state for exports
+    # that carry no head (e.g. arctic-embed v2.0 is CLS-pooled by design).
+    pooling: str = "graph"
 
 
 @dataclass(frozen=True)
@@ -107,6 +115,38 @@ class RecallCfg:
     # answers the query); injecting them anyway spends context on noise and teaches the reader
     # that recalled memory is usually junk. Only applied to reranked scores, never to RRF.
     min_rerank_score: float
+    # A curated note whose text reads like a CURRENT-STATE claim (who has what, what is up,
+    # which port serves which model) is labelled STATE at recall with its as-of date, and is
+    # called stale once it is this many days old with no `metadata.verify` line. Labelled and
+    # slightly down-ranked, never hidden: a dated narrative still has value; an undated state
+    # claim injected as truth is how 2026-09-10's three wrong answers happened.
+    stale_days: float = 7.0
+    # Knowledge-feed records (claudemem/knowledge_feed.py) given their own slots in recall when
+    # the feed's publisher has handed per-prompt delivery to local memory (feed_owner()).
+    feeds_k: int = 4
+
+
+@dataclass(frozen=True)
+class ObserverCfg:
+    """Distillation of finished sessions into dated observations.
+
+    Raw transcript is a poor memory substrate: it is bulky, repetitive, and mostly scaffolding
+    around a few durable facts. Rather than filter that noise at retrieval time forever, the
+    observer converts each finished session into a short list of dated observations ONCE, so the
+    retrievable layer holds conclusions instead of conversation.
+    """
+    enabled: bool
+    base_url: str          # any OpenAI-compatible endpoint; the model is swappable
+    model: str
+    api_key_env: str       # env var holding a key, when the endpoint wants one
+    timeout_seconds: float
+    max_tokens: int        # thinking models return empty content when this is too small
+    temperature: float
+    max_input_chars: int   # bounds prefill cost per session
+    max_spans: int         # salient spans fed per session
+    max_observations: int  # cap on what one session may contribute
+    min_session_chunks: int
+    backfill_sessions: int  # sessions distilled per pass
 
 
 @dataclass(frozen=True)
@@ -157,6 +197,7 @@ class Config:
     contextual: ContextualCfg
     consolidation: ConsolidationCfg
     recall: RecallCfg
+    observer: ObserverCfg
     unify: UnifyCfg
     delivery: DeliveryCfg
     server: ServerCfg
@@ -185,7 +226,8 @@ _DEFAULTS: dict = {
     },
     "embeddings": {"provider": "local", "model": "BAAI/bge-small-en-v1.5", "dim": 384,
                    "query_prefix": "", "doc_prefix": "", "document_microbatch_size": 4,
-                   "threads": 4},
+                   "threads": 4, "onnx_file": "onnx/model.onnx", "max_length": 512,
+                   "pooling": "graph"},
     "reranker": {"enabled": True, "provider": "local", "model": "Xenova/ms-marco-MiniLM-L-6-v2",
                  "hot_path": False, "candidates": 30, "threads": 4},
     "contextual": {"enabled": True, "model": "claude-haiku-4-5", "enrich_notes": True,
@@ -194,7 +236,12 @@ _DEFAULTS: dict = {
                       "min_interval_hours": 24.0, "candidate_cap": 15},
     "recall": {"top_k": 6, "bm25_k": 40, "vector_k": 40, "rrf_k": 60, "min_terms": 3,
                "max_chars": 8000, "recency_half_life_days": 45.0, "snippet_chars": 600,
-               "include_facts": True, "facts_k": 4, "min_rerank_score": 0.0},
+               "include_facts": True, "facts_k": 4, "min_rerank_score": 0.0, "stale_days": 7.0},
+    "observer": {"enabled": True, "base_url": "http://127.0.0.1:8090/v1",
+                 "model": "gemma", "api_key_env": "CLAUDEMEM_OBSERVER_API_KEY",
+                 "timeout_seconds": 600.0, "max_tokens": 2048, "temperature": 0.0,
+                 "max_input_chars": 24000, "max_spans": 24, "max_observations": 12,
+                 "min_session_chunks": 4, "backfill_sessions": 3},
     "unify": {"max_facts": 300, "group_by": "project"},
     "delivery": {"client_timeout_seconds": 8.0, "server_deadline_seconds": 6.0,
                  "receipt_timeout_seconds": 0.75, "hook_concurrency": 4,
@@ -270,6 +317,7 @@ def load_config() -> Config:
     ct = raw["contextual"]
     co = raw["consolidation"]
     rc = raw["recall"]
+    ob = raw["observer"]
     un = raw["unify"]
     dl = raw["delivery"]
     sv = raw["server"]
@@ -304,7 +352,10 @@ def load_config() -> Config:
         embeddings=EmbeddingsCfg(provider=em["provider"], model=em["model"], dim=int(em["dim"]),
                                  query_prefix=em["query_prefix"], doc_prefix=em["doc_prefix"],
                                  document_microbatch_size=max(1, int(em["document_microbatch_size"])),
-                                 threads=max(0, int(em["threads"]))),
+                                 threads=max(0, int(em["threads"])),
+                                 onnx_file=str(em.get("onnx_file") or "onnx/model.onnx"),
+                                 max_length=max(16, int(em.get("max_length") or 512)),
+                                 pooling=str(em.get("pooling") or "graph").lower()),
         reranker=RerankerCfg(enabled=_b(rr["enabled"]), provider=rr["provider"], model=rr["model"],
                              hot_path=_b(rr["hot_path"]), candidates=int(rr["candidates"]),
                              threads=max(0, int(rr["threads"]))),
@@ -323,7 +374,23 @@ def load_config() -> Config:
                          recency_half_life_days=float(rc["recency_half_life_days"]),
                          snippet_chars=int(rc["snippet_chars"]), include_facts=_b(rc["include_facts"]),
                          facts_k=int(rc["facts_k"]),
-                         min_rerank_score=float(rc["min_rerank_score"])),
+                         min_rerank_score=float(rc["min_rerank_score"]),
+                         stale_days=max(0.0, float(rc.get("stale_days", 7.0))),
+                         feeds_k=max(0, int(rc.get("feeds_k", 4)))),
+        observer=ObserverCfg(
+            enabled=_b(ob["enabled"]), base_url=str(ob["base_url"]).rstrip("/"),
+            model=str(ob["model"]), api_key_env=str(ob["api_key_env"]),
+            timeout_seconds=max(5.0, float(ob["timeout_seconds"])),
+            # A thinking model spends this budget on reasoning before it emits any content, so a
+            # small cap silently yields an empty answer rather than a short one.
+            max_tokens=max(256, int(ob["max_tokens"])),
+            temperature=max(0.0, float(ob["temperature"])),
+            max_input_chars=max(1000, int(ob["max_input_chars"])),
+            max_spans=max(1, int(ob["max_spans"])),
+            max_observations=max(1, int(ob["max_observations"])),
+            min_session_chunks=max(1, int(ob["min_session_chunks"])),
+            backfill_sessions=max(0, int(ob["backfill_sessions"])),
+        ),
         unify=UnifyCfg(max_facts=int(un["max_facts"]), group_by=un["group_by"]),
         delivery=DeliveryCfg(
             client_timeout_seconds=client_timeout,

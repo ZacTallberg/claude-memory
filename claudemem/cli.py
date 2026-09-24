@@ -17,7 +17,7 @@ def cmd_index(args):
     from .indexer import index
     cfg, store = _store_and_cfg()
     stats = index(cfg, store, full=args.full, progress=lambda m: print(m),
-                  only_provider=args.provider)
+                  only_provider=args.provider, notes_only=getattr(args, "notes", False))
     print(json.dumps(stats.as_dict(), indent=2))
     if getattr(args, "promote", False):
         from .promote import mine_candidates
@@ -193,11 +193,110 @@ def cmd_killswitch(args):
         print("DISABLED" if killed() else "enabled")
 
 
+def _resolve_note(ref: str):
+    """A note by name, by path, or by unique name prefix -> Path (curated roots only)."""
+    from pathlib import Path
+    from .config import load_config
+    from .facts import load_notes
+    cfg = load_config()
+    p = Path(ref)
+    if p.is_file():
+        return p
+    notes = load_notes(cfg)
+    exact = [n for n in notes if n.name == ref or Path(n.path).stem == ref]
+    if len(exact) == 1:
+        return Path(exact[0].path)
+    prefix = [n for n in notes if n.name.startswith(ref)]
+    if len(prefix) == 1:
+        return Path(prefix[0].path)
+    if not exact and not prefix:
+        raise SystemExit(f"no curated note named {ref!r}")
+    names = sorted({n.name for n in exact + prefix})[:8]
+    raise SystemExit(f"{ref!r} is ambiguous: {', '.join(names)}")
+
+
+def _reindex_notes_quietly():
+    from .indexer import index
+    cfg, store = _store_and_cfg()
+    index(cfg, store, full=False, progress=None, only_provider=None)
+
+
+def cmd_stale(args):
+    """State-shaped curated notes with no verify line, oldest first."""
+    from .config import load_config
+    from .facts import load_notes
+    from .staleness import iter_stale
+    cfg = load_config()
+    rows = iter_stale(load_notes(cfg), stale_days=float(args.days if args.days is not None
+                                                       else cfg.recall.stale_days),
+                      include_verified=args.all)
+    if args.project:
+        rows = [r for r in rows if r["project"] == args.project]
+    if args.json:
+        print(json.dumps({"count": len(rows), "notes": rows}, indent=2))
+        return
+    if not rows:
+        print("no unverified state notes")
+        return
+    print(f"{len(rows)} state-shaped curated note(s) without a verify line (oldest first):")
+    for r in rows:
+        age = f"{r['age_days']:.0f} d" if r["age_days"] is not None else "undated"
+        flag = "STALE " if r["stale"] else "      "
+        print(f"  {flag}{age:>7}  {r['name']}  [{r['project']}/{r['type']}]")
+        print(f"           signals: {', '.join(r['signals'][:4])}")
+        print(f"           {r['description'][:150]}")
+    print("attach the check:  mem attest <name> --verify \"<command or URL>\" [--asof YYYY-MM-DD]")
+    print("or retire it:      mem retire <name> --superseded-by \"<where the truth lives now>\"")
+
+
+def cmd_feed_sync(args):
+    """Apply new lines from every knowledge feed (~/.agent-memory/feeds/*.jsonl), then embed."""
+    from dataclasses import asdict
+    from . import knowledge_feed
+    from .indexer import embed_pending
+    cfg, store = _store_and_cfg()
+    fs = knowledge_feed.sync(cfg, store, dry_run=args.dry_run, from_start=args.from_start)
+    out = asdict(fs)
+    if not args.dry_run:
+        out["embedded"] = embed_pending(cfg, store, progress=lambda m: print(m))
+    print(json.dumps(out, indent=2))
+
+
+def cmd_feed_search(args):
+    """Search only knowledge-feed records (they stay out of per-prompt recall by default)."""
+    from .retriever import Retriever
+    cfg, store = _store_and_cfg()
+    for r in Retriever(cfg, store).search_feeds(args.query, k=args.k):
+        meta = r.chunk.meta or {}
+        print(f"[{r.score:.3f}] {meta.get('feed')}/{meta.get('record_id')}  ({meta.get('type')})")
+        for line in r.chunk.content.splitlines()[:12]:
+            print("  " + line[:300])
+        print()
+
+
+def cmd_attest(args):
+    from .staleness import attest
+    path = _resolve_note(args.note)
+    res = attest(path, verify=args.verify, asof=args.asof)
+    print(json.dumps(res, indent=2))
+    _reindex_notes_quietly()
+
+
+def cmd_retire(args):
+    from .staleness import retire
+    path = _resolve_note(args.note)
+    res = retire(path, superseded_by=args.superseded_by, reason=args.reason or "")
+    print(json.dumps(res, indent=2))
+    _reindex_notes_quietly()
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="mem", description="shared local agent-memory CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("index"); s.add_argument("--full", action="store_true")
+    s.add_argument("--notes", action="store_true",
+                   help="re-run only the curated-note phase (picks up note-reading code changes)")
     s.add_argument("--provider")
     s.add_argument("--promote", action="store_true"); s.set_defaults(fn=cmd_index)
     s = sub.add_parser("embed"); s.set_defaults(fn=cmd_embed)
@@ -217,7 +316,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--cwd")
     s.set_defaults(fn=cmd_delivery_check)
     s = sub.add_parser("backup"); s.add_argument("--if-due", action="store_true")
-    s.add_argument("--retention", type=int, default=14); s.add_argument("--verify")
+    s.add_argument("--retention", type=int, default=3); s.add_argument("--verify")
     s.set_defaults(fn=cmd_backup)
     s = sub.add_parser("sanitize"); s.add_argument("--apply", action="store_true")
     s.set_defaults(fn=cmd_sanitize)
@@ -227,6 +326,25 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("conflicts", help="inspect unresolved structured temporal claims")
     s.add_argument("--strict", action="store_true", help="exit non-zero when conflicts exist")
     s.set_defaults(fn=cmd_conflicts)
+    s = sub.add_parser("stale", help="state-shaped curated notes with no verify line, oldest first")
+    s.add_argument("--days", type=float, help="stale threshold in days (default: config recall.stale_days)")
+    s.add_argument("--project"); s.add_argument("--all", action="store_true",
+                                                help="include state notes that already carry a verify line")
+    s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_stale)
+    s = sub.add_parser("attest", help="attach the check that proves a note's state (metadata.verify) and/or its as-of date")
+    s.add_argument("note", help="note name, unique name prefix, or path")
+    s.add_argument("--verify", help="a command or URL that returns the current truth")
+    s.add_argument("--asof", help="YYYY-MM-DD the state was last known true")
+    s.set_defaults(fn=cmd_attest)
+    s = sub.add_parser("retire", help="supersede a note with no replacement: name where the truth lives now")
+    s.add_argument("note", help="note name, unique name prefix, or path")
+    s.add_argument("--superseded-by", required=True, help="a note name, URL, command, or sentence")
+    s.add_argument("--reason"); s.set_defaults(fn=cmd_retire)
+    s = sub.add_parser("feed-sync", help="index new lines from ~/.agent-memory/feeds/*.jsonl")
+    s.add_argument("--dry-run", action="store_true"); s.add_argument("--from-start", action="store_true")
+    s.set_defaults(fn=cmd_feed_sync)
+    s = sub.add_parser("feed-search", help="search knowledge-feed records only")
+    s.add_argument("query"); s.add_argument("--k", type=int, default=6); s.set_defaults(fn=cmd_feed_search)
     s = sub.add_parser("adapters", help="list built-in and installed transcript adapters")
     s.set_defaults(fn=cmd_adapters)
     s = sub.add_parser("models", help="list embedding models supported by installed FastEmbed")

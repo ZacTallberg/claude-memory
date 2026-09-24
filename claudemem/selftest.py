@@ -445,6 +445,75 @@ def run_selftest(verbose: bool = True) -> bool:
                 "temporal and visibility rules constrain automatic recall")
     ctx.check("temporal lifecycle and visibility constrain automatic recall", c_note_lifecycle)
 
+    def c_staleness_labels():
+        """A state claim is labelled STATE with its as-of date and its check; a durable fact is
+        only dated; an old unverified state claim is stale; a retired note leaves recall."""
+        from datetime import datetime, timezone
+        from . import staleness
+        from .lifecycle import fact_is_active, normalize_lifecycle
+        from .store.base import Fact
+        now = datetime(2026, 9, 10, tzinfo=timezone.utc)
+        state = staleness.assess(
+            description="alice and bob still need the tenant-side mail grant",
+            body="OPEN manual gate until the admin runs it.",
+            meta={"metadata": {"modified": "2026-08-13T00:00:00Z"}}, mtime=None, now=now)
+        fact = staleness.assess(description="EmployeeId is the HR warehouse join key (VARCHAR 50).",
+                                body="Filter IsCurrent = 1 for the current row version.",
+                                meta={"metadata": {"modified": "2026-06-01T00:00:00Z"}},
+                                mtime=None, now=now)
+        checked = staleness.assess(
+            description="gpu-01 :8001 serves the large model behind an alias",
+            body="verify: curl http://127.0.0.1:8001/v1/models",
+            meta={"metadata": {"asof": "2026-09-10"}}, mtime=None, now=now)
+        base = dict(id=1, path="p", project="global", name="n", title="n", type="reference",
+                    tags=[], origin_session_id=None)
+        indexed = Fact(**base, description="still needs the grant", body="",
+                       mtime=None, meta={"asof": "2026-08-13", "verify": None,
+                                         "state_signals": ["still needs"], "staleness_schema": 1})
+        via_meta = staleness.assess_fact(indexed, now=now)
+        retired = Fact(**base, description="", body="", mtime=None,
+                       meta=normalize_lifecycle({"metadata": {"status": "superseded"}}))
+        ok = (state.is_state and state.stale and state.verify is None
+              and state.label().startswith("STATE as of 2026-08-13 (28 d ago) · UNVERIFIED")
+              and not fact.is_state and fact.label() == "as of 2026-06-01 (101 d ago)"
+              and checked.is_state and not checked.stale
+              and checked.label().endswith("verify before acting: curl http://127.0.0.1:8001/v1/models")
+              and via_meta.is_state and via_meta.stale and via_meta.asof is not None
+              and not fact_is_active(retired))
+        return ok, (f"state={state.label()!r} fact={fact.label()!r}")
+    ctx.check("state claims are labelled with as-of date and check; durable facts only dated",
+              c_staleness_labels)
+
+    def c_staleness_frontmatter_roundtrip():
+        """attest writes verify/asof under metadata: preserving every other byte; retire marks
+        the note superseded and the loader then reports it inactive."""
+        from datetime import datetime, timezone
+        from . import staleness
+        from .facts import load_note
+        with tempfile.TemporaryDirectory() as d:
+            p = _synthetic_note(Path(d))
+            before = p.read_text(encoding="utf-8")
+            staleness.attest(p, verify="curl http://127.0.0.1:7777/health", asof="2026-09-10")
+            after = p.read_text(encoding="utf-8")
+            nd = load_note(p, "selftest")
+            body_kept = before.split("---\n", 2)[2] == after.split("---\n", 2)[2]
+            attested = (nd is not None and nd.verify == "curl http://127.0.0.1:7777/health"
+                        and nd.asof == "2026-09-10" and "  verify: " in after and "  asof: 2026-09-10" in after
+                        and after.count("metadata:") == 1 and "  claims:" in after
+                        and "originSessionId: sess-xyz" in after)
+            staleness.retire(p, superseded_by="the live /health endpoint", reason="selftest",
+                             now=datetime(2026, 9, 10, tzinfo=timezone.utc))
+            text = p.read_text(encoding="utf-8")
+            nd2 = load_note(p, "selftest")
+            retired = (nd2 is not None and nd2.lifecycle.get("status") == "superseded"
+                       and "superseded_by: the live /health endpoint" in text
+                       and text.split("---\n", 2)[2].startswith("> RETIRED 2026-09-10: superseded by the live /health endpoint — selftest")
+                       and "See [[recall-hook]]" in text)
+        return (body_kept and attested and retired,
+                f"body_kept={body_kept} attested={attested} retired={retired}")
+    ctx.check("attest and retire edit frontmatter in place and the loader honours them",
+              c_staleness_frontmatter_roundtrip)
+
     def c_typed_claim_conflicts():
         from .facts import load_note
         from .lifecycle import fact_is_recallable
@@ -497,6 +566,131 @@ def run_selftest(verbose: bool = True) -> bool:
         expected = {("global.md", "global"), ("alpha.md", "alpha"), ("old.md", "legacy")}
         return found == expected, f"found={sorted(found)}"
     ctx.check("agent-neutral note root coexists with legacy Claude notes", c_neutral_note_roots)
+
+    # ---- subject identity: a memory belongs to what it is ABOUT, not where it was typed ----
+    def c_subject_worktree_is_the_same_subject():
+        """MUST FIRE. The whole point: a worktree and its main checkout are one subject.
+
+        Built from a real temporary repository and a real `git worktree add`, not a mocked path,
+        because the mechanism under test is git's own `.git`-file -> commondir indirection.
+        """
+        import subprocess as sp
+        import tempfile
+        from .subject import resolve_subject, same_subject
+        with tempfile.TemporaryDirectory() as td:
+            main = Path(td) / "mainrepo"
+            main.mkdir()
+            run = lambda *a: sp.run(a, cwd=str(main), capture_output=True, text=True, timeout=60)
+            if sp.run(["git", "--version"], capture_output=True).returncode != 0:
+                return True, "git unavailable; skipped by degrading to pass"
+            run("git", "init", "-q")
+            run("git", "remote", "add", "origin",
+                "git@gitlab.example.local:group/widget.git")
+            (main / "f.txt").write_text("x", encoding="utf-8")
+            run("git", "add", "-A")
+            run("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+            wt = Path(td) / "wt-responder-widget-0001"
+            run("git", "worktree", "add", "-q", str(wt), "HEAD")
+            if not wt.exists():
+                return False, "could not create a worktree to test against"
+            a, b = resolve_subject(main), resolve_subject(wt)
+            if not (a.resolved and b.resolved):
+                return False, f"subject unresolved: main={a.reason} worktree={b.reason}"
+            if a.key != "gitlab.example.local/group/widget":
+                return False, f"remote not normalized: {a.key!r}"
+            if not same_subject(main, wt):
+                return False, f"worktree {b.key!r} != main {a.key!r} — the bug this fixes"
+            return True, f"both resolve to {a.key}"
+    ctx.check("a worktree resolves to the SAME subject as its main checkout",
+              c_subject_worktree_is_the_same_subject)
+
+    def c_subject_does_not_merge_unrelated():
+        """MUST NOT FIRE. Widening delivery is only safe if it stays inside one subject."""
+        from .subject import normalize_remote, same_subject
+        spellings = ["git@h.local:g/r.git", "ssh://git@h.local/g/r.git",
+                     "https://user:tok@h.local/g/r", "HTTPS://H.local/g/r.git/"]
+        keys = {normalize_remote(s) for s in spellings}
+        if keys != {"h.local/g/r"}:
+            return False, f"spellings of one remote disagreed: {sorted(keys)}"
+        if normalize_remote("git@h.local:g/other.git") == "h.local/g/r":
+            return False, "two different repositories collapsed into one subject"
+        # Two UNRESOLVED directories must never be called the same subject on a name match.
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            x, y = Path(td) / "a" / "same", Path(td) / "b" / "same"
+            x.mkdir(parents=True)
+            y.mkdir(parents=True)
+            if same_subject(x, y):
+                return False, "two non-repositories with equal leaf names matched"
+        return True, "spellings unify; distinct repos and unresolved paths stay apart"
+    ctx.check("distinct repositories never collapse into one subject",
+              c_subject_does_not_merge_unrelated)
+
+    def c_project_scope_accepts_every_legitimate_label():
+        """A project-scoped note must reach the subject from any of its checkouts."""
+        from .lifecycle import fact_is_recallable
+        from .store.base import Fact
+
+        def note(project):
+            return Fact(id="f1", type="project", name="n", title="t", description="d",
+                        body="b", project=project, tags=[], path=None,
+                        origin_session_id=None,
+                        meta={"visibility": "project", "status": "active", "confidence": 1.0})
+
+        labels = {"git.example.com/team/budget-app",
+                  "budget-app", "-wt-responder-budget-app-0633"}
+        if not fact_is_recallable(note("budget-app"), project_labels=labels):
+            return False, "a note labelled with the repo leaf was withheld from its own worktree"
+        if not fact_is_recallable(
+                note("git.example.com/team/budget-app"),
+                project_labels=labels):
+            return False, "a note labelled with the canonical subject was withheld"
+        if fact_is_recallable(note("some-other-project"), project_labels=labels):
+            return False, "ANOTHER project's note was delivered — scope leak"
+        if fact_is_recallable(note("budget-app"), project_labels=set()):
+            return False, "a project note was delivered with NO identity to match against"
+        return True, "legacy leaf and canonical subject both match; foreign project refused"
+    ctx.check("project-scoped notes reach every checkout of their subject, and no other",
+              c_project_scope_accepts_every_legitimate_label)
+
+    def c_provenance_is_carried():
+        """An unattended note must be labelled as one; an attended note must not be."""
+        from .subject import authorship
+        from .recall_format import provenance_label
+        from .store.base import Fact
+        if authorship({}).get("authored_by") != "attended":
+            return False, "a normal session was not recorded as attended"
+        un = authorship({"FLEET_AUTOWORKER": "1", "FLEET_RUN_ITEM": "fleet:task:0633"})
+        if un.get("authored_by") != "unattended" or un.get("authored_task") != "fleet:task:0633":
+            return False, f"unattended authorship not carried: {un}"
+        if authorship({"FLEET_AUTOWORKER": "0"}).get("authored_by") != "attended":
+            return False, "FLEET_AUTOWORKER=0 was misread as unattended"
+
+        def note(meta):
+            return Fact(id="f", type="project", name="n", title="t", description="d", body="b",
+                        project="p", tags=[], path=None, origin_session_id=None, meta=meta)
+
+        if "UNATTENDED" not in provenance_label(note({"authored_by": "unattended"})):
+            return False, "an unattended note was not labelled for the reader"
+        if provenance_label(note({"authored_by": "attended"})) != "":
+            return False, "an attended note was noisily labelled"
+        return True, "unattended notes announce themselves; attended notes stay quiet"
+    ctx.check("note provenance is carried and shown, never inferred", c_provenance_is_carried)
+
+    def c_partiality_is_announced():
+        """A recall that could not look properly must SAY so, not return a quiet empty."""
+        from .recall_format import format_partiality
+        if format_partiality([]) != "":
+            return False, "a complete answer emitted a partiality notice, devaluing the signal"
+        if format_partiality(None) != "":
+            return False, "None was treated as a limitation"
+        block = format_partiality(["the warm retrieval server was not reachable"])
+        if "INCOMPLETE" not in block or "not reachable" not in block:
+            return False, "the notice did not state the limitation"
+        if "</memory-partial>" not in block:
+            return False, "the notice was not a closed block"
+        return True, "silence when whole; an explicit notice when not"
+    ctx.check("an incomplete recall announces what it could not see", c_partiality_is_announced)
 
     def c_local_http_boundary():
         from .local_security import is_loopback_host, is_safe_origin
@@ -775,7 +969,10 @@ def run_selftest(verbose: bool = True) -> bool:
             hits = store.search_vector(qv, cfg.recall.vector_k)
             parity = True
             fallback = True
-            if hasattr(store, "_chunk_vector_matrix") and getattr(store, "_vec", False):
+            # Gate on the snapshot METHOD, not a field: 2026-09-23 the snapshot's fields moved
+            # into an immutable object, and a field gate would have skipped this parity check
+            # silently while still reporting a pass.
+            if hasattr(store, "_chunk_vector_snapshot") and getattr(store, "_vec", False):
                 import sqlite_vec
                 raw = store._read_conn().execute(
                     "SELECT rowid,distance FROM chunks_vec WHERE embedding MATCH ? "

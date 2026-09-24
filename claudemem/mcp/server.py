@@ -37,7 +37,9 @@ from claudemem.memory_types import (MEMORY_KINDS, find_claim_conflicts,
                                     normalize_memory_metadata)
 from claudemem.note_io import atomic_write_text
 from claudemem.paths import (canonical_memory_root, is_curated_note_path, iter_memory_dirs,
-                             memory_write_roots, project_from_cwd, safe_under)
+                             memory_write_roots, project_from_cwd, project_identity,
+                             safe_under)
+from claudemem.subject import authorship
 from claudemem.providers.embeddings import NullEmbeddingProvider
 from claudemem.providers.reranker import NoopReranker
 from claudemem.recall_format import format_recall
@@ -316,7 +318,8 @@ def recall(prompt: str, session_id: str | None = None, cwd: str | None = None) -
     results = ret.search(p, tier="hot", exclude_session=session_id,
                          k=cfg.recall.top_k, do_rerank=False)
     facts = (ret.search_facts(p, cfg.recall.facts_k, qvec=None, automatic=True,
-                              project=project_from_cwd(cwd))
+                              project=project_from_cwd(cwd),
+                              project_labels=project_identity(cwd))
              if cfg.recall.include_facts else [])
     text = format_recall(results, facts, cfg, request_id=request_id)
     try:
@@ -609,6 +612,9 @@ def _render_note(*, name: str, title: str, description: str, type: str,
                        ("supersedes", supersedes), ("provenance", provenance)):
         if value:
             meta[key] = value
+    # WHO wrote this, carried rather than inferred. A note authored by an unattended responder was
+    # never read by a person; a reader who cannot tell is trusting a review that never happened.
+    meta.update(authorship())
     front = {"name": name, "title": title, "description": description or title, "metadata": meta}
     fm = yaml.safe_dump(front, sort_keys=False, allow_unicode=True, default_flow_style=False)
     return f"---\n{fm}---\n\n{body}\n"

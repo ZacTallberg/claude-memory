@@ -143,6 +143,10 @@ def sanitize_sqlite(cfg: Config, *, apply: bool = False) -> dict:
                                  (item["id"], item["search_text"]))
                     if vec_available and _table_exists(conn, "chunks_vec"):
                         conn.execute("DELETE FROM chunks_vec WHERE rowid=?", (item["id"],))
+                        # Tell warm snapshots (claudemem.store.sqlite_store) the vector is gone.
+                        if _table_exists(conn, "chunks_vec_log"):
+                            conn.execute("INSERT INTO chunks_vec_log(chunk_id,op) VALUES (?,'del')",
+                                         (item["id"],))
                 elif table == "facts":
                     conn.execute(
                         """UPDATE facts SET name=?,title=?,project=?,tags=?,description=?,body=?,

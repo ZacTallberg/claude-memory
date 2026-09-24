@@ -16,9 +16,21 @@ from datetime import datetime, timezone
 
 from .config import Config
 from .lifecycle import fact_is_active, fact_is_recallable
+from .staleness import assess_fact
 from .providers.embeddings import EmbeddingProvider, get_embedding_provider
 from .providers.reranker import Reranker, get_reranker
 from .store.base import Chunk, Fact, Store
+
+#: Chunk kind of knowledge-feed records (claudemem/knowledge_feed.py).
+FEED_CHUNK_KIND = "feed"
+
+
+def feed_in_recall() -> bool:
+    """Whether per-prompt recall may surface knowledge-feed rows. Off by default: a feed's
+    publisher may already deliver the same knowledge into prompts (the fleet hub's guidance
+    block), and two channels double the tokens. Turn it on when the feed takes over."""
+    import os
+    return str(os.environ.get("CLAUDEMEM_FEED_IN_RECALL", "")).strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass
@@ -71,20 +83,29 @@ class Retriever:
         except Exception:
             return None
 
+    def search_feeds(self, query: str, *, k: int | None = None, tier: str = "full") -> list[Result]:
+        """Search only knowledge-feed records (claudemem/knowledge_feed.py)."""
+        return self.search(query, tier=tier, k=k, kinds=(FEED_CHUNK_KIND,))
+
     def search(self, query: str, *, tier: str = "full", exclude_session: str | None = None,
                k: int | None = None, do_rerank: bool | None = None,
                qvec: list[float] | None = None, use_bm25: bool = True,
-               use_vector: bool = True) -> list[Result]:
+               use_vector: bool = True, kinds: tuple[str, ...] | None = None) -> list[Result]:
         if not query or not query.strip():
             return []
         rc = self.cfg.recall
         k = k or rc.top_k
-        bm25 = (self.store.search_bm25(query, rc.bm25_k, exclude_session=exclude_session)
+        kinds = tuple(kinds) if kinds else None
+        # Knowledge-feed rows stay out of recall unless asked for (see feed_in_recall).
+        exclude = None if (kinds or feed_in_recall()) else (FEED_CHUNK_KIND,)
+        bm25 = (self.store.search_bm25(query, rc.bm25_k, exclude_session=exclude_session, kinds=kinds,
+                                         exclude_kinds=exclude)
                 if use_bm25 else [])
 
         if qvec is None and use_vector:
             qvec = self.embed_query(query)
-        vec = (self.store.search_vector(qvec, rc.vector_k, exclude_session=exclude_session)
+        vec = (self.store.search_vector(qvec, rc.vector_k, exclude_session=exclude_session, kinds=kinds,
+                                          exclude_kinds=exclude)
                if use_vector and qvec else [])
 
         fused = self._rrf([bm25, vec])
@@ -176,7 +197,18 @@ class Retriever:
     # ---- curated facts ----
     def search_facts(self, query: str, k: int | None = None,
                      qvec: list[float] | None = None, *, automatic: bool = False,
-                     project: str | None = None) -> list[Fact]:
+                     project: str | None = None,
+                     project_labels: set[str] | None = None,
+                     rerank_short: bool = False) -> list[Fact]:
+        """Curated notes for a query.
+
+        ``rerank_short`` cross-encodes the eligible candidates on their SHORT fields only
+        (title + description, capped at 300 chars) and orders by that score. It is the prompt
+        path's rerank: 2,000-char transcript passages measured 2.6-3.6 s per 30 on this CPU and
+        drove recall p50 to 7.0 s (2026-09-23), while short fields cost ~0.1-0.3 s. The score
+        only ORDERS; it is not a floor -- ms-marco logits on title-length text sat below 0 for
+        97% of the notes that were delivered on real prompts, so a floor would drop nearly all.
+        """
         k = k or self.cfg.recall.facts_k
         if qvec is None:
             qvec = self.embed_query(query)
@@ -195,8 +227,14 @@ class Retriever:
                 importance, confidence = 0.7, 1.0
             # RRF-scale rank gaps are intentionally small enough for strong explicit metadata to
             # move an adjacent item, while the bounded factors cannot catapult distant noise.
+            # An unverified STATE claim past cfg.recall.stale_days yields a slot to a fresher or
+            # checked note of equal relevance; it is never hidden (the label says what it is).
+            try:
+                stale = assess_fact(fact, stale_days=self.cfg.recall.stale_days).stale
+            except Exception:
+                stale = False
             return (1.0 / (self.cfg.recall.rrf_k + rank)) * (0.9 + 0.1 * importance) * (
-                0.95 + 0.05 * confidence)
+                0.95 + 0.05 * confidence) * (0.9 if stale else 1.0)
         weighted_candidates.sort(key=authored_score, reverse=True)
         candidates = [fact for _rank, fact in weighted_candidates]
         if self.fact_rank_multiplier is not None:
@@ -212,9 +250,14 @@ class Retriever:
             candidates = [fact for _rank, fact in ranked]
         out: list[Fact] = []
         seen: set[str] = set()
+        # The pool is exactly the k asked for (the prompt path already asks for twice its
+        # slots so the session receipt can skip held notes). Padding it to reranker.candidates
+        # (30) measured 650-850 ms under live load, most of a 2.1 s recall (2026-09-23).
+        rerank = rerank_short and self.reranker.available()
         for fact in candidates:
             if automatic:
-                eligible = fact_is_recallable(fact, project=project)
+                eligible = fact_is_recallable(fact, project=project,
+                                              project_labels=project_labels)
             else:
                 eligible = fact_is_active(fact)
             if not eligible:
@@ -227,4 +270,12 @@ class Retriever:
             out.append(fact)
             if len(out) >= k:
                 break
-        return out
+        if rerank and len(out) > 1:
+            try:
+                items = [(i, (f"{f.title} — {f.description or ''}")[:300])
+                         for i, f in enumerate(out)]
+                order = self.reranker.rerank(query, items, top_n=len(items))
+                out = [out[i] for i, _score in order]
+            except Exception:
+                pass  # keep the fused order; a reranker fault must never cost the notes
+        return out[:k]

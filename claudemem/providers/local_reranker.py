@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ..config import Config
 from ..log import get_logger
+from . import model_cache_dir
 from .reranker import Reranker
 
 log = get_logger(__name__)
@@ -16,7 +17,8 @@ class FastEmbedReranker(Reranker):
         # Same ORT oversubscription trap as the embedder, and it bites harder here: reranking is
         # the dominant hot-path cost (30 candidates measured at 1462ms unbounded vs 478ms at 4).
         threads = cfg.reranker.threads or None
-        self._model = TextCrossEncoder(model_name=cfg.reranker.model, threads=threads)
+        self._model = TextCrossEncoder(model_name=cfg.reranker.model, threads=threads,
+                                       cache_dir=model_cache_dir())
         self.name = f"fastembed-rerank:{cfg.reranker.model}"
         log.info("FastEmbedReranker ready model=%s threads=%s", cfg.reranker.model, threads)
 

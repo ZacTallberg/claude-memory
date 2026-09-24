@@ -10,6 +10,7 @@ from .log import get_logger
 from .memory_types import normalize_memory_metadata
 from .paths import iter_note_files
 from .security import redact_secrets
+from . import staleness
 from .text import (collapse_ws, extract_wikilinks, normalize_note_type,
                    note_origin_session, parse_frontmatter)
 
@@ -33,6 +34,11 @@ class NoteData:
     importance: float
     claims: list[dict]
     mtime: float
+    # Staleness (claudemem.staleness): when the note's state was last known true, the check that
+    # proves it now, and the state-claim phrases found in it. Recall prints all three.
+    asof: str | None = None
+    verify: str | None = None
+    state_signals: list[str] = field(default_factory=list)
 
 
 def _title_from(meta: dict, fallback_filename: str) -> str:
@@ -68,22 +74,35 @@ def load_note(path: Path, project: str) -> NoteData | None:
         for key in ("subject", "predicate", "object", "provenance"):
             if claim.get(key):
                 claim[key] = redact_secrets(str(claim[key]))[0]
+    description = collapse_ws(redact_secrets(str(meta.get("description", "")))[0])
+    body_text = redact_secrets(body)[0].strip()
+    mtime = path.stat().st_mtime
+    try:
+        judged = staleness.assess(description=description, body=body_text, meta=meta, mtime=mtime)
+        asof = judged.asof.strftime("%Y-%m-%d") if judged.asof else None
+        verify, signals = judged.verify, judged.signals
+    except Exception as e:  # staleness is advisory; a note must still index without it
+        log.warning("staleness assessment failed for %s: %s", path, e)
+        asof, verify, signals = None, None, []
     return NoteData(
         path=str(path),
         project=project,
         name=str(meta.get("name") or path.stem),
         title=_title_from(meta, path.name),
-        description=collapse_ws(redact_secrets(str(meta.get("description", "")))[0]),
+        description=description,
         type=normalize_note_type(meta),
         tags=[str(t) for t in tags],
         origin_session_id=note_origin_session(meta),
-        body=redact_secrets(body)[0].strip(),
+        body=body_text,
         wikilinks=extract_wikilinks(body),
         lifecycle=lifecycle,
         memory_kind=memory_meta["memory_kind"],
         importance=memory_meta["importance"],
         claims=memory_meta["claims"],
-        mtime=path.stat().st_mtime,
+        mtime=mtime,
+        asof=asof,
+        verify=verify,
+        state_signals=signals,
     )
 
 

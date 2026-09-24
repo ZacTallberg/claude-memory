@@ -52,7 +52,8 @@ _cache: dict[str, EmbeddingProvider] = {}
 def get_embedding_provider(cfg: Config) -> EmbeddingProvider:
     """Singleton per provider+model. Lazy import so the package loads without heavy deps."""
     key = (f"{cfg.embeddings.provider}:{cfg.embeddings.model}:{cfg.embeddings.dim}:"
-           f"{cfg.embeddings.query_prefix}:{cfg.embeddings.doc_prefix}")
+           f"{cfg.embeddings.query_prefix}:{cfg.embeddings.doc_prefix}:"
+           f"{cfg.embeddings.onnx_file}:{cfg.embeddings.max_length}:{cfg.embeddings.pooling}")
     if key in _cache:
         return _cache[key]
 
@@ -62,6 +63,9 @@ def get_embedding_provider(cfg: Config) -> EmbeddingProvider:
         if provider == "local":
             from .local_fastembed import FastEmbedProvider
             inst = FastEmbedProvider(cfg)
+        elif provider == "onnx":
+            from .local_onnx import OnnxSentenceProvider
+            inst = OnnxSentenceProvider(cfg)
         elif provider == "ollama":
             from .ollama_embed import OllamaEmbedProvider
             inst = OllamaEmbedProvider(cfg)

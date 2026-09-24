@@ -51,8 +51,21 @@ def main() -> None:
                      retrieval_mode=mode, vector_used=bool(res.get("vector_used")),
                      chars=len(res.get("additionalContext") or ""))
         text = res.get("additionalContext") or ""
+        blocks = dict(res.get("receipt_blocks") or {})
+        # A healthy engine can still be answering over a subject it could not resolve. Say so on
+        # this path too, or the honest notice would only ever appear when something else broke --
+        # once per session per distinct notice (receipts.partial_key), not on every prompt.
+        notice = _partiality(cwd, None)
+        if notice:
+            from claudemem.receipts import load as load_receipt, partial_key
+            from claudemem.recall_format import format_partiality
+            block = format_partiality(notice)
+            if partial_key(block) not in load_receipt(session_id):
+                text = f"{block}\n\n{text}" if text else block
+                blocks[partial_key(block)] = block
         if text:
-            emit_context(text, EVENT)
+            emitted = emit_context(text, EVENT)
+            _remember(session_id, emitted, blocks)
         _receipt(cfg, request_id=request_id, session_id=session_id, prompt=prompt,
                  status=("delivered" if text else "miss"), res=res)
         # A healthy hybrid miss is complete. Do not repeat it with BM25 or mislabel it fallback.
@@ -61,6 +74,42 @@ def main() -> None:
     # 2) Fallback: local keyword-only (no embedding model load).
     _local_keyword(cfg, prompt, session_id, cwd=cwd, request_id=request_id,
                    reason="server-unavailable")
+
+
+def _remember(session_id: str | None, emitted: str, blocks) -> None:
+    """Record what reached the model: only records whose block is inside the emitted text."""
+    try:
+        from claudemem.receipts import add, landed
+        add(session_id, landed(emitted, blocks if isinstance(blocks, dict) else {}))
+    except Exception:
+        pass
+
+
+def _partiality(cwd: str | None, reason: str | None) -> list[str]:
+    """What this particular answer could not see. Empty when the answer is whole.
+
+    Built from facts we already hold rather than guessed: which retrieval engine actually ran, and
+    whether this working directory has a subject at all. Saying "keyword-only" out loud matters
+    because a semantic miss and a lexical miss look identical from the outside.
+    """
+    out: list[str] = []
+    if reason:
+        engine = {"server-unavailable": "the warm retrieval server was not reachable",
+                  "timeout": "the retrieval server exceeded its deadline",
+                  "shed": "the retrieval server was saturated and shed this request",
+                  "error": "the retrieval server returned an error"}.get(reason, str(reason))
+        out.append(f"{engine} — this answer is KEYWORD-ONLY, so a note that matches by meaning "
+                   "rather than by wording was not found")
+    try:
+        from claudemem.subject import resolve_subject
+        subject = resolve_subject(cwd)
+        if not subject.resolved:
+            out.append(f"this directory has no canonical project subject ({subject.reason}), "
+                       "so notes scoped to a specific project were withheld")
+    except Exception:
+        out.append("the project subject could not be resolved, so project-scoped notes "
+                   "were withheld")
+    return out
 
 
 def _local_keyword(cfg, prompt: str, session_id: str | None, *, cwd: str | None,
@@ -77,15 +126,41 @@ def _local_keyword(cfg, prompt: str, session_id: str | None, *, cwd: str | None,
     r = Retriever(cfg, store,
                   embedder=NullEmbeddingProvider(cfg.embeddings.dim),
                   reranker=NoopReranker())
+    from claudemem.receipts import chunk_key, fact_key, load as load_receipt
+    held_keys = load_receipt(session_id)
     query = recall_query(prompt, cwd)
     results = r.search(query, tier="hot", exclude_session=session_id,
-                       k=cfg.recall.top_k, do_rerank=False)
-    from claudemem.paths import project_from_cwd
-    facts = (r.search_facts(query, cfg.recall.facts_k, automatic=True,
-                            project=project_from_cwd(cwd))
-             if cfg.recall.include_facts else [])
+                       k=cfg.recall.top_k * 2, do_rerank=False)
+    results = [x for x in results if chunk_key(x.chunk) not in held_keys][:cfg.recall.top_k]
+    from claudemem.paths import project_from_cwd, project_identity
+    ranked = (r.search_facts(query, cfg.recall.facts_k * 2, automatic=True,
+                             project=project_from_cwd(cwd),
+                             project_labels=project_identity(cwd))
+              if cfg.recall.include_facts else [])
+    facts = [f for f in ranked if fact_key(f) not in held_keys][:cfg.recall.facts_k]
+    held = [f for f in ranked if fact_key(f) in held_keys][:cfg.recall.facts_k]
     # Log even a zero-result miss — recall hit-rate is unmeasurable otherwise.
-    text = format_recall(results, facts, cfg, request_id=request_id) if (results or facts) else ""
+    # The partiality notice is emitted even on a zero-result miss: "I could not look properly" is
+    # precisely the case an empty injection would otherwise hide.
+    partiality = _partiality(cwd, reason)
+    blocks: dict = {}
+    if partiality:
+        # Said once per session per distinct notice (receipts.partial_key).
+        from claudemem.receipts import partial_key
+        from claudemem.recall_format import format_partiality
+        pblock = format_partiality(partiality)
+        if partial_key(pblock) in held_keys:
+            partiality = None
+        else:
+            blocks[partial_key(pblock)] = pblock
+    # The fallback serves owned fleet knowledge too (keyword-only): the publisher's gate may have
+    # withheld its own block on the strength of the previous prompt's health, and a dead server
+    # must cost ranking quality here, never the knowledge itself.
+    from claudemem.knowledge_feed import owned_feed_records
+    feeds, _owner = owned_feed_records(r, query, None, held_keys, cfg)
+    text = (format_recall(results, facts, cfg, request_id=request_id, partiality=partiality,
+                          blocks=blocks, held=held, feeds=feeds)
+            if (results or facts or partiality or feeds) else "")
     try:
         store.log_injection(hook="recall-fallback", session_id=session_id,
                             prompt_excerpt=prompt[:200], n_recalled=len(results),
@@ -102,7 +177,7 @@ def _local_keyword(cfg, prompt: str, session_id: str | None, *, cwd: str | None,
     write_health(source="local-fallback", backend=type(store).__name__)
     if not text:
         return
-    emit_context(text, EVENT)
+    _remember(session_id, emit_context(text, EVENT), blocks)
 
 
 def _receipt(cfg, *, request_id: str, session_id: str | None, prompt: str,
@@ -122,6 +197,7 @@ def _receipt(cfg, *, request_id: str, session_id: str | None, prompt: str,
         "vector_used": bool(res.get("vector_used")),
         "chunk_ids": list(res.get("chunk_ids") or []),
         "fact_ids": list(res.get("fact_ids") or []),
+        "phases": res.get("phases") or {},
     }, timeout=cfg.delivery.receipt_timeout_seconds)
 
 

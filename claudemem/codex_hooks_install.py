@@ -5,10 +5,10 @@ registration into Codex's user-level hook file while preserving all unrelated ho
 """
 from __future__ import annotations
 
-import json
-import shutil
+import copy
 from pathlib import Path
 
+from . import settings_io
 from .config import ROOT, load_config
 
 HOOKS_FILE = Path.home() / ".codex" / "hooks.json"
@@ -71,38 +71,33 @@ def _desired() -> dict:
 
 
 def _load() -> dict:
-    if not HOOKS_FILE.exists():
-        return {"description": "User-level lifecycle hooks."}
-    try:
-        return json.loads(HOOKS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {"description": "User-level lifecycle hooks."}
+    # utf-8-sig and FAIL CLOSED: an unparseable hooks.json is refused, never treated as empty.
+    return settings_io.load(HOOKS_FILE, default={"description": "User-level lifecycle hooks."})
 
 
-def _save(data: dict) -> None:
-    HOOKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if HOOKS_FILE.exists():
-        shutil.copy2(HOOKS_FILE, HOOKS_FILE.with_suffix(".json.bak"))
-    HOOKS_FILE.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+def _save(data: dict, before: dict) -> None:
+    settings_io.save(HOOKS_FILE, data, before=before, is_ours=_is_ours, trailing_newline=True)
 
 
 def install() -> str:
     data = _load()
+    before = copy.deepcopy(data)
     hooks = data.setdefault("hooks", {})
     for event, desired in _desired().items():
         hooks[event] = [entry for entry in hooks.get(event, []) if not _is_ours(entry)] + desired
-    _save(data)
+    _save(data, before)
     return f"installed Codex hooks into {HOOKS_FILE}"
 
 
 def uninstall() -> str:
     data = _load()
+    before = copy.deepcopy(data)
     hooks = data.get("hooks", {})
     for event in list(hooks):
         hooks[event] = [entry for entry in hooks[event] if not _is_ours(entry)]
         if not hooks[event]:
             del hooks[event]
-    _save(data)
+    _save(data, before)
     return f"removed shared-memory hooks from {HOOKS_FILE}"
 
 

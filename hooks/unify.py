@@ -29,6 +29,14 @@ def main() -> None:
     if not in_scope(cwd, cfg):
         return
 
+    # Every SessionStart (startup, resume, clear, compact) rebuilds the context, so what the
+    # session "already held" is gone: forget it, or recall would withhold notes it no longer has.
+    try:
+        from claudemem.receipts import reset
+        reset(session_id)
+    except Exception:
+        pass
+
     _ensure_server(cfg)
     request_id = uuid.uuid4().hex
     res = call_server("/api/unify", {"cwd": cwd, "session_id": session_id, "source": source,

@@ -6,6 +6,7 @@ with `paradedb.score(id)` ranking — safe for arbitrary prompt text.
 """
 from __future__ import annotations
 
+import json
 import threading
 from datetime import datetime
 from typing import Iterable, Sequence
@@ -129,6 +130,20 @@ class PostgresStore(Store):
             c.execute("SELECT id, bytes_indexed, mtime, session_id, project FROM sources WHERE path=%s", (path,))
             return c.fetchone()
 
+    def get_source_meta(self, path: str) -> dict | None:
+        with self._lock, self._cur() as c:
+            c.execute("SELECT meta FROM sources WHERE path=%s", (path,))
+            row = c.fetchone()
+        if not row:
+            return None
+        meta = row["meta"] if isinstance(row, dict) else row[0]
+        if isinstance(meta, str):
+            try:
+                return json.loads(meta or "{}")
+            except ValueError:
+                return {}
+        return meta or {}
+
     def upsert_source(self, *, path, kind, project, session_id, bytes_indexed, mtime, meta=None) -> int:
         with self._lock, self._cur() as c:
             c.execute("""INSERT INTO sources(path, kind, project, session_id, bytes_indexed, mtime,
@@ -190,7 +205,7 @@ class PostgresStore(Store):
 
     # ---- retrieval ----
     @staticmethod
-    def _filter_sql(exclude_session, kinds) -> tuple[str, list]:
+    def _filter_sql(exclude_session, kinds, exclude_kinds=None) -> tuple[str, list]:
         clauses, params = [], []
         if exclude_session:
             clauses.append("(session_id IS NULL OR session_id <> %s)")
@@ -198,12 +213,15 @@ class PostgresStore(Store):
         if kinds:
             clauses.append("kind = ANY(%s)")
             params.append(list(kinds))
+        if exclude_kinds:
+            clauses.append("NOT (kind = ANY(%s))")
+            params.append(list(exclude_kinds))
         return ((" AND " + " AND ".join(clauses)) if clauses else ""), params
 
-    def search_bm25(self, query, k, *, exclude_session=None, kinds=None) -> list[Candidate]:
+    def search_bm25(self, query, k, *, exclude_session=None, kinds=None, exclude_kinds=None) -> list[Candidate]:
         if not query.strip():
             return []
-        extra, params = self._filter_sql(exclude_session, kinds)
+        extra, params = self._filter_sql(exclude_session, kinds, exclude_kinds)
         sql = (f"SELECT id, paradedb.score(id) AS s FROM chunks "
                f"WHERE id @@@ paradedb.match('search_text', %s){extra} "
                f"ORDER BY s DESC LIMIT %s")
@@ -212,10 +230,10 @@ class PostgresStore(Store):
             return [Candidate(chunk_id=r["id"], rank=i + 1, score=float(r["s"]))
                     for i, r in enumerate(c.fetchall())]
 
-    def search_vector(self, qvec, k, *, exclude_session=None, kinds=None) -> list[Candidate]:
+    def search_vector(self, qvec, k, *, exclude_session=None, kinds=None, exclude_kinds=None) -> list[Candidate]:
         if not qvec:
             return []
-        extra, params = self._filter_sql(exclude_session, kinds)
+        extra, params = self._filter_sql(exclude_session, kinds, exclude_kinds)
         lit = _vec_literal(qvec)
         sql = (f"SELECT id, 1 - (embedding <=> %s::vector) AS sim FROM chunks "
                f"WHERE embedding IS NOT NULL{extra} "

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import time
 from typing import Callable
 
@@ -34,10 +35,65 @@ class IndexStats:
     sources_pruned: int = 0
     embedded: int = 0
     candidates_drafted: int = 0
+    feed_put: int = 0
+    feed_revoked: int = 0
     errors: int = 0
+    skipped: str = ""
 
     def as_dict(self) -> dict:
         return self.__dict__.copy()
+
+
+class _IndexSingleFlight:
+    """One index pass per store at a time, machine-wide, whoever starts it.
+
+    Measured 2026-09-24 on one workstation: two full passes ran at once (the warm server's and a
+    detached CLI one) with Defender scanning both, and the box sat at 88% of 32 cores. The lifecycle
+    hook falls back to spawning a CLI pass when the server does not answer within 2 s -- which is
+    exactly when the server is already busy indexing -- so each busy moment spawned another
+    indexer that made the next one busier. A second pass now returns at once instead.
+
+    An OS byte lock on ``<db>.index.lock``: released by the OS when its holder dies, so a crashed
+    or orphaned indexer can never wedge indexing. Stores without a file path are not guarded."""
+
+    def __init__(self, store: Store):
+        path = getattr(store, "path", None)
+        self.path = Path(str(path) + ".index.lock") if path else None
+        self._fh = None
+
+    def __enter__(self) -> bool:
+        if self.path is None:
+            return True
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = open(self.path, "a+b")
+            self._fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+            return False
+
+    def __exit__(self, *exc) -> None:
+        if self._fh is None:
+            return
+        try:
+            self._fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            self._fh.close()
+            self._fh = None
 
 
 def _emit(progress: Progress, msg: str) -> None:
@@ -50,13 +106,30 @@ def _emit(progress: Progress, msg: str) -> None:
 
 
 def index(cfg: Config, store: Store, *, full: bool = False, progress: Progress = None,
-          only_provider: str | None = None) -> IndexStats:
+          only_provider: str | None = None, notes_only: bool = False) -> IndexStats:
+    """``notes_only`` re-runs the curated-note phase regardless of the stat fingerprint and skips
+    transcripts entirely: the way to pick up a code change in how notes are read (lifecycle,
+    staleness) without re-parsing every transcript from byte zero as ``full`` does.
+
+    Single-flight per store (_IndexSingleFlight): a pass that finds another running returns at
+    once with ``skipped`` set; the running pass already covers what this one would have read."""
+    with _IndexSingleFlight(store) as ok:
+        if not ok:
+            stats = IndexStats(skipped="another index pass holds the lock")
+            _emit(progress, "index skipped: another pass is already running")
+            return stats
+        return _index_locked(cfg, store, full=full, progress=progress,
+                             only_provider=only_provider, notes_only=notes_only)
+
+
+def _index_locked(cfg: Config, store: Store, *, full: bool, progress: Progress,
+                  only_provider: str | None, notes_only: bool) -> IndexStats:
     provider = get_embedding_provider(cfg)
     ctx = Contextualizer(cfg)
     stats = IndexStats()
 
     # --- transcripts (incremental) ---
-    tfiles = discover_transcripts(cfg, only_provider=only_provider)
+    tfiles = [] if notes_only else discover_transcripts(cfg, only_provider=only_provider)
     _emit(progress, f"scanning {len(tfiles)} transcripts...")
     for tf in tfiles:
         try:
@@ -140,7 +213,7 @@ def index(cfg: Config, store: Store, *, full: bool = False, progress: Progress =
         try:
             fingerprint = f"{facts_mod.notes_fingerprint(cfg)}|{embedding_model_id}"
             previous = (store.kv_get("index:notes_fingerprint") or {}).get("value")
-            notes_changed = full or previous != fingerprint
+            notes_changed = full or notes_only or previous != fingerprint
         except Exception:
             notes_changed = True  # never skip on a broken signal; fail toward doing the work
         if not notes_changed:
@@ -169,6 +242,9 @@ def index(cfg: Config, store: Store, *, full: bool = False, progress: Progress =
                              and existing.meta.get("embedding_model") == embedding_model
                              and existing.meta.get("lifecycle_schema") == 2
                              and existing.meta.get("conflict_ids", []) == conflicts_by_note.get(nd.path, []))
+                # staleness fields (asof/verify/state_signals) ride along when a note is (re)indexed
+                # and are DERIVED from text at recall when an older row lacks them; forcing every
+                # note through here for them would replay per-note enrichment for 379 notes.
                 if unchanged:
                     stats.notes_unchanged += 1
                     continue
@@ -186,6 +262,10 @@ def index(cfg: Config, store: Store, *, full: bool = False, progress: Progress =
                                   mtime=nd.mtime, meta={"wikilinks": nd.wikilinks,
                                                        "embedding_model": embedding_model,
                                                        "lifecycle_schema": 2,
+                                                       "staleness_schema": 1,
+                                                       "asof": nd.asof,
+                                                       "verify": nd.verify,
+                                                       "state_signals": nd.state_signals,
                                                        "memory_kind": nd.memory_kind,
                                                        "importance": nd.importance,
                                                        "claims": nd.claims,
@@ -237,6 +317,20 @@ def index(cfg: Config, store: Store, *, full: bool = False, progress: Progress =
                          {"value": fingerprint, "paths": [nd.path for nd in notes]})
         except Exception:
             log.exception("could not record note fingerprint; next pass will redo the note phase")
+
+    # --- knowledge feeds (claudemem/knowledge_feed.py); before embed so new records embed now ---
+    if only_provider is None and not notes_only:
+        try:
+            from . import knowledge_feed
+            fs = knowledge_feed.sync(cfg, store)
+            stats.feed_put, stats.feed_revoked = fs.put, fs.revoked
+            stats.errors += fs.errors
+            if fs.put or fs.revoked or fs.reset or fs.errors:
+                _emit(progress, "feeds: %d put, %d unchanged, %d revoked, %d reset, %d errors"
+                      % (fs.put, fs.unchanged, fs.revoked, fs.reset, fs.errors))
+        except Exception as e:
+            stats.errors += 1
+            log.exception("knowledge feed sync failed: %s", e)
 
     # --- embed pending chunks ---
     stats.embedded = embed_pending(cfg, store, provider, progress=progress)

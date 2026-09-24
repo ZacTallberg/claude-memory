@@ -20,7 +20,8 @@ from claudemem.config import load_config
 from claudemem.facts import load_note, load_notes
 from claudemem.log import get_logger
 from claudemem.memory_types import find_claim_conflicts
-from claudemem.paths import is_curated_note_path, killed, project_from_cwd, set_killed
+from claudemem.paths import (is_curated_note_path, killed, project_from_cwd,
+                             project_identity, set_killed)
 from claudemem.recall_format import format_recall, format_unify
 from claudemem.security import redact_secrets
 from claudemem.text import human_age, recall_query, should_recall, snippet
@@ -54,22 +55,32 @@ _hook_pool = ThreadPoolExecutor(max_workers=HOOK_CONCURRENCY, thread_name_prefix
 _shed = {"recall": 0, "unify": 0}
 
 
-async def _bounded(kind: str, work, empty: dict) -> dict:
+async def _bounded(kind: str, work, empty: dict, trace: dict | None = None) -> dict:
     """Run `work` in a thread under an admission cap and a wall-clock deadline.
 
     Returns `empty` instead of blocking when saturated or too slow — the caller's fallback is
     keyword-only recall, which is strictly better than a hang. Shedding is counted, never silent.
+
+    ``trace``, when given, is the dict the work fills with its phase timings. A request that
+    times out used to leave nothing but "exceeded 12.0s deadline"; now the worker, which keeps
+    running after its caller gave up, logs where its time went when it does finish.
     """
     if not _hook_slots.acquire(blocking=False):
         _shed[kind] += 1
         log.warning("%s shed: %d concurrent requests already in flight", kind, HOOK_CONCURRENCY)
         return {**empty, "shed": True}
+    if trace is not None:
+        trace["_submitted"] = time.perf_counter()
 
     def guarded():
         try:
             return work()
         finally:
             _hook_slots.release()
+            if trace is not None and trace.get("_abandoned"):
+                log.warning("%s finished %d ms after its caller gave up; phases=%s", kind,
+                            int((time.perf_counter() - trace["_abandoned"]) * 1000),
+                            {k: v for k, v in trace.items() if not k.startswith("_")})
 
     future = asyncio.get_running_loop().run_in_executor(_hook_pool, guarded)
     try:
@@ -78,7 +89,11 @@ async def _bounded(kind: str, work, empty: dict) -> dict:
         return await asyncio.wait_for(asyncio.shield(future), timeout=HOOK_DEADLINE_S)
     except asyncio.TimeoutError:
         _shed[kind] += 1
-        log.warning("%s exceeded %.1fs deadline; returning empty", kind, HOOK_DEADLINE_S)
+        if trace is not None:
+            trace["_abandoned"] = time.perf_counter()
+        log.warning("%s exceeded %.1fs deadline; returning empty; phases so far=%s", kind,
+                    HOOK_DEADLINE_S,
+                    {k: v for k, v in (trace or {}).items() if not k.startswith("_")})
         return {**empty, "timeout": True}
     except Exception as e:
         _shed[kind] += 1
@@ -238,31 +253,65 @@ async def api_recall(req: Request):
     query = recall_query(prompt, body.get("cwd"))
 
     def work():
+        from claudemem.receipts import chunk_key, fact_key, load as load_receipt
+
         t0 = time.time()
-        tier = "full" if cfg.reranker.hot_path else "hot"
+        clock = [time.perf_counter()]
+        trace["queued_ms"] = int((clock[0] - trace.get("_submitted", clock[0])) * 1000)
+
+        def mark(name):
+            now = time.perf_counter()
+            trace[name] = int((now - clock[0]) * 1000)
+            clock[0] = now
+
         qv = st.retriever.embed_query(query)  # embed once, reuse for chunks + facts
+        mark("embed_ms")
         mode = "hybrid" if qv else "keyword-only"
-        results = st.retriever.search(query, tier=tier, exclude_session=session_id,
-                                      k=cfg.recall.top_k, qvec=qv)
-        facts = (st.retriever.search_facts(
-                 query, cfg.recall.facts_k, qvec=qv, automatic=True,
-                 project=project_from_cwd(body.get("cwd")))
-                 if cfg.recall.include_facts else [])
-        text = format_recall(results, facts, cfg, request_id=request_id)
+        # What this session already holds is not sent again. Ask for twice the slots so the
+        # ones freed by the receipt are filled by the next-best records rather than left empty.
+        held_keys = load_receipt(session_id)
+        # Transcripts are NEVER cross-encoded on the prompt path: 30 passages of up to 2,000
+        # chars cost 2.6-3.6 s on this CPU and were the whole of the measured 7.0 s p50. The
+        # prompt-path rerank is the short-field note rerank below (reranker.hot_path).
+        results = st.retriever.search(query, tier="hot", exclude_session=session_id,
+                                      k=cfg.recall.top_k * 2, qvec=qv, do_rerank=False)
+        results = [r for r in results if chunk_key(r.chunk) not in held_keys][:cfg.recall.top_k]
+        mark("chunks_ms")
+        facts, held = [], []
+        if cfg.recall.include_facts:
+            ranked = st.retriever.search_facts(
+                query, cfg.recall.facts_k * 2, qvec=qv, automatic=True,
+                project=project_from_cwd(body.get("cwd")),
+                project_labels=project_identity(body.get("cwd")),
+                rerank_short=cfg.reranker.hot_path)
+            facts = [f for f in ranked if fact_key(f) not in held_keys][:cfg.recall.facts_k]
+            held = [f for f in ranked if fact_key(f) in held_keys][:cfg.recall.facts_k]
+        mark("notes_ms")
+        from claudemem.knowledge_feed import owned_feed_records
+        feeds, feed_owner = owned_feed_records(st.retriever, query, qv, held_keys, cfg)
+        mark("feeds_ms")
+        blocks: dict = {}
+        text = format_recall(results, facts, cfg, request_id=request_id, blocks=blocks,
+                             held=held, feeds=feeds)
+        mark("format_ms")
         latency = int((time.time() - t0) * 1000)
         # Do not put telemetry writes on the prompt path. Completion and client delivery remain
         # separate counters in /healthz; the hook receipt is the only durable injection row.
         _last_retrieval.update(mode=mode, ts=time.time(), latency_ms=latency,
                                completed=int(_last_retrieval.get("completed") or 0) + 1)
         return {"additionalContext": text, "n_recalled": len(results), "n_facts": len(facts),
+                "n_feeds": len(feeds), "feed_owner": feed_owner,
                 "latency_ms": latency, "retrieval_mode": mode, "vector_used": bool(qv),
                 "chunk_ids": [result.chunk.id for result in results],
                 "fact_ids": [fact.id for fact in facts],
+                "n_held": len(held), "receipt_blocks": blocks,
+                "phases": {k: v for k, v in trace.items() if not k.startswith("_")},
                 "request_id": request_id}
 
+    trace: dict = {}
     return await _bounded("recall", work,
                           {"additionalContext": "", "n_recalled": 0, "n_facts": 0,
-                           "request_id": request_id})
+                           "request_id": request_id}, trace=trace)
 
 
 @router.post("/api/delivery")
@@ -282,6 +331,10 @@ async def api_delivery(req: Request):
                "retrieval_mode": mode, "vector_used": bool(body.get("vector_used")),
                "chunk_ids": _positive_ids(body.get("chunk_ids")),
                "fact_ids": _positive_ids(body.get("fact_ids"))}
+    phases = body.get("phases")
+    if isinstance(phases, dict):
+        details["phases"] = {str(k)[:24]: int(v) for k, v in list(phases.items())[:12]
+                             if isinstance(v, (int, float))}
 
     def persist_receipt():
         get_state().store.log_injection(

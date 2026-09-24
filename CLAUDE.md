@@ -12,3 +12,7 @@ Hard rules:
 - Canonical curated notes live in the client-neutral `~/.agent-memory/notes` tree. Historical
   Claude memory folders are compatibility inputs. Do not make the harness hub- or client-specific.
 - Lifecycle hooks must never fetch or execute remote code. The dashboard/API is loopback-only.
+- A note stores WHERE the truth lives, not the truth: a state claim (who has what, what is up,
+  which port serves which model) carries `metadata.verify` (the command or URL that answers now)
+  and `metadata.asof`; recall labels state claims with their age and prints the check
+  (`claudemem/staleness.py`, `mem stale|attest|retire`, docs/MEMORY_MODEL.md § State claims).

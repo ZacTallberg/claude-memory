@@ -60,7 +60,7 @@ function Start-BackupCheck {
     $stdout = Join-Path $logDir "backup.stdout.log"
     $stderr = Join-Path $logDir "backup.stderr.log"
     $script:backupProcess = Start-Process -FilePath $py `
-      -ArgumentList @("-m", "claudemem", "backup", "--if-due", "--retention", "14") `
+      -ArgumentList @("-m", "claudemem", "backup", "--if-due", "--retention", "3") `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     Write-Log "backup check started asynchronously (pid=$($script:backupProcess.Id))"
   } catch { Write-Log "backup check failed to start: $($_.Exception.Message)" }

@@ -46,6 +46,52 @@ marking a genuinely multi-valued relation as `many`. Inspect conflicts with `mem
 MCP `memory_conflicts` tool. This is deliberately fail-closed: unresolved truth is not injected as if
 it were settled.
 
+## State claims: as-of and verify
+
+A durable fact ("EmployeeId is the HR join key") and a state claim ("Alice still needs the
+mail grant", "port 8001 serves the 26B", "verify_agent is red") are different kinds of
+knowledge, and prose does not mark the difference. A state claim is true on the day it is written
+and decays from then on; nothing edits the note when the world changes, because the person who
+changes the world (an admin in a portal, a deploy, a restart) is not the agent that wrote it.
+Measured 2026-09-10: three wrong answers in one day, each from a note that was right when written.
+
+So every curated note dates itself at recall, and a state claim says so:
+
+```
+- [project] mail_ingest — ... alice and bob still need the tenant-side grant
+  STATE as of 2026-08-13 (28 d ago) · UNVERIFIED — no verify line; check the live surface before acting on it
+- [reference] gpu-01 :8001 — the alias to the large model
+  STATE as of 2026-09-10 (today) · verify before acting: curl http://127.0.0.1:8001/v1/models
+- [reference] HR join key — EmployeeId, VARCHAR(50)
+  as of 2026-06-01 (101 d ago)
+```
+
+* **as-of** is the date the state was last known true: `metadata.asof` (YYYY-MM-DD) if the
+  author set it, else the harness's `metadata.modified`, else the file mtime.
+* **verify** is the check that returns the current truth: `metadata.verify` or a body line
+  `verify: <command or URL>`. Write the check, not the answer. "Run
+  `mail_grant_probe <user>`" outlives "Alice lacks the grant".
+* A state claim past `recall.stale_days` (default 7) with no verify line is **stale**: it is
+  still injected, labelled UNVERIFIED, and ranked slightly below a checked or fresher note of
+  equal relevance. It is never hidden: dated narrative has value, and hiding is what made the
+  original conflict rule fail-closed for explicit claims only.
+* Detection is a literal phrase list (`claudemem.staleness.STATE_PATTERNS`): "still needs",
+  "is down", "not yet", "as of 2026-…", "port 8001 serves …", "no user picker". A false STATE
+  label costs one extra line; a missed one costs a wrong act, so the list errs toward labelling.
+
+Verbs:
+
+```
+mem stale [--days N] [--project P] [--all] [--json]   # state notes with no check, oldest first
+mem attest <note> --verify "<command or URL>" [--asof YYYY-MM-DD]
+mem retire <note> --superseded-by "<note name, URL, command, or sentence>" [--reason ...]
+```
+
+`attest` and `retire` edit the frontmatter `metadata:` block in place and leave every other
+byte of the file alone; `retire` sets `status: superseded` (which the lifecycle already withholds
+from automatic recall) and prepends a `> RETIRED <date>: superseded by …` line so a human reading
+the file sees it first. Both reindex the notes afterwards.
+
 ## Consolidation
 
 `mem consolidate` mines durable candidate memories from transcripts. The indexer may run the same

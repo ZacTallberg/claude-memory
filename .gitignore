@@ -4,6 +4,7 @@ data/
 __pycache__/
 *.pyc
 .fastembed_cache/
+models/
 
 # kill switch is operational state, not source
 DISABLED

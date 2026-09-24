@@ -81,11 +81,19 @@ def fact_is_active(fact, *, now: datetime | None = None) -> bool:
 
 
 def fact_is_recallable(fact, *, project: str | None = None,
-                       now: datetime | None = None) -> bool:
+                       now: datetime | None = None,
+                       project_labels: set[str] | None = None) -> bool:
     """Whether a fact may enter automatic context for this project.
 
     Low-confidence and ``private`` notes are manual-only. ``project`` is delivered only to a
-    matching cwd-derived project label. ``machine`` is available in every installed context.
+    matching project label. ``machine`` is available in every installed context.
+
+    ``project_labels`` is the full set of labels that legitimately name this subject (see
+    ``paths.project_identity``): the canonical origin remote, its leaf, any monorepo app, and the
+    working directory's own leaf. A git WORKTREE is the same subject as its main checkout, so a
+    note authored from one must reach the other; matching on the directory leaf alone split those
+    in two (measured 2026-09-15: ten worktree namespaces on one machine). When it is omitted the
+    single ``project`` label is used, so existing callers behave exactly as before.
     """
     if not fact_is_active(fact, now=now):
         return False
@@ -102,6 +110,13 @@ def fact_is_recallable(fact, *, project: str | None = None,
     visibility = str((fact.meta or {}).get("visibility") or "machine").lower()
     if visibility == "machine":
         return True
-    if visibility == "project" and project:
-        return str(fact.project or "").casefold() == str(project).casefold()
+    if visibility == "project":
+        labels = {str(label).casefold() for label in (project_labels or set()) if label}
+        if project:
+            labels.add(str(project).casefold())
+        if not labels:
+            # No identity to check against is not a licence to deliver: a project-scoped note
+            # with nothing to match is withheld, not broadcast.
+            return False
+        return str(fact.project or "").casefold() in labels
     return False

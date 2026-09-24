@@ -68,6 +68,11 @@ class Store(ABC):
     @abstractmethod
     def get_source(self, path: str) -> dict | None:
         """{'id','bytes_indexed','mtime',...} or None."""
+    def get_source_meta(self, path: str) -> dict | None:
+        """The meta dict stored with a source, or None. Not abstract: a backend without it
+        just makes fleet_knowledge rewrite a record it could have skipped."""
+        return None
+
     @abstractmethod
     def upsert_source(self, *, path: str, kind: str, project: str,
                       session_id: str | None, bytes_indexed: int,
@@ -88,10 +93,12 @@ class Store(ABC):
     # --- retrieval (return candidate lists; NO fusion here) ---
     @abstractmethod
     def search_bm25(self, query: str, k: int, *, exclude_session: str | None = None,
-                    kinds: Sequence[str] | None = None) -> list[Candidate]: ...
+                    kinds: Sequence[str] | None = None,
+                    exclude_kinds: Sequence[str] | None = None) -> list[Candidate]: ...
     @abstractmethod
     def search_vector(self, qvec: list[float], k: int, *, exclude_session: str | None = None,
-                      kinds: Sequence[str] | None = None) -> list[Candidate]: ...
+                      kinds: Sequence[str] | None = None,
+                      exclude_kinds: Sequence[str] | None = None) -> list[Candidate]: ...
     @abstractmethod
     def get_chunks(self, ids: Iterable[int]) -> list[Chunk]:
         """Fetch full chunks by id (order need not be preserved; caller reorders)."""

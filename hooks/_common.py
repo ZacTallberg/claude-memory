@@ -28,15 +28,22 @@ def read_event() -> dict:
 _emitting = __import__("threading").Lock()
 
 
-def emit_context(text: str, event_name: str) -> None:
+def emit_context(text: str, event_name: str) -> str:
+    """Write the context envelope; return EXACTLY the text emitted ("" when nothing was).
+
+    9,500 keeps every output under Claude Code's 10,000-character hook ceiling, above which the
+    model is shown a 2,000-character preview instead of the text. Callers record delivery
+    receipts against the returned text, never against what they meant to send.
+    """
     text = (text or "")[:9500]
     if not text.strip():
-        return
+        return ""
     with _emitting:
         sys.stdout.write(json.dumps({
             "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}
         }))
         sys.stdout.flush()
+    return text
 
 
 def call_server(path: str, payload: dict, timeout: float) -> dict | None:
