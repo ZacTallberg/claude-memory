@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Recall no longer derives staleness labels on the prompt path. The index pass fills them in on rows
+  written by an older version, and the phrase scan is cached per text. The notes step fell from about
+  1-3 s to about 0.03-0.12 s on a fully loaded machine.
+- Background-task events delivered through UserPromptSubmit no longer trigger recall.
+- The warm server runs one priority step above normal on Windows.
+
 ## 0.3.0 — 2026-08-03
 
 - Added semantic, episodic, and procedural memory kinds plus bounded importance metadata.

@@ -243,9 +243,13 @@ def _index_locked(cfg: Config, store: Store, *, full: bool, progress: Progress,
                              and existing.meta.get("lifecycle_schema") == 2
                              and existing.meta.get("conflict_ids", []) == conflicts_by_note.get(nd.path, []))
                 # staleness fields (asof/verify/state_signals) ride along when a note is (re)indexed
-                # and are DERIVED from text at recall when an older row lacks them; forcing every
-                # note through here for them would replay per-note enrichment for 379 notes.
+                # and are DERIVED from text at recall when a row lacks them, which costs seconds per
+                # prompt. An unchanged row without them gets just those fields: no re-embedding.
                 if unchanged:
+                    if existing.meta.get("staleness_schema") != 1:
+                        store.update_fact_meta(existing.id, {
+                            **existing.meta, "staleness_schema": 1, "asof": nd.asof,
+                            "verify": nd.verify, "state_signals": nd.state_signals})
                     stats.notes_unchanged += 1
                     continue
                 emb = None

@@ -825,6 +825,21 @@ def run_selftest(verbose: bool = True) -> bool:
                 f"trivial={trivial} real={real} continuation={continuation}")
     ctx.check("recall gate drops noise but keeps and expands continuation cues", c_terms)
 
+    def c_harness_events():
+        from .text import recall_query, should_recall
+        event = ("[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event.\n\n"
+                 "<task-notification>\n<task-id>abc</task-id>\n<summary>Background command "
+                 "\"Resume the retriever build\" completed</summary>\n</task-notification>")
+        typed = "why does the postgres embedding retriever time out"
+        silent = not should_recall(event, cfg.recall.min_terms)
+        mixed = should_recall(event + "\n" + typed, cfg.recall.min_terms)
+        query = recall_query(event + "\n" + typed)
+        plain = recall_query(typed) == typed
+        return (silent and mixed and query == typed and plain,
+                f"event_silent={silent} typed_kept={mixed} query={query!r}")
+    ctx.check("harness events never trigger recall; words typed beside them still do",
+              c_harness_events)
+
     def c_promotion_signal_floor():
         from .promote import _Cluster, _Lesson, _eligible_for_review
         from .store.base import Chunk

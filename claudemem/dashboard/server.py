@@ -62,6 +62,24 @@ def create_app() -> FastAPI:
 app = create_app()
 
 
+def _raise_priority() -> None:
+    """Prompts wait on this process, so builds and searches must not outrank it on a busy machine.
+
+    ABOVE_NORMAL is one step up and needs no privilege; the work here is short bursts."""
+    import sys
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x00008000):
+            log.warning("could not raise process priority: error %d", ctypes.get_last_error())
+    except Exception as exc:
+        log.warning("could not raise process priority: %s", exc)
+
+
 def run(host: str = "127.0.0.1", port: int = 7777, open_browser: bool = True) -> None:
     import uvicorn
     if not is_loopback_host(host):
@@ -71,5 +89,6 @@ def run(host: str = "127.0.0.1", port: int = 7777, open_browser: bool = True) ->
         )
     if open_browser:
         threading.Timer(1.8, lambda: webbrowser.open(f"http://{host}:{port}")).start()
+    _raise_priority()
     log.info("serving shared agent memory on http://%s:%d", host, port)
     uvicorn.run(app, host=host, port=port, log_level="warning")

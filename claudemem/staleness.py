@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -69,9 +70,17 @@ _VERIFY_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?verify(?:\*\*)?\s*:\s*(.
 
 def state_signals(text: str, *, limit: int = 6) -> list[str]:
     """The state-claim phrases found in ``text`` (deduplicated, in order), at most ``limit``."""
+    return list(_state_signals(text or "", limit))
+
+
+@lru_cache(maxsize=4096)
+def _state_signals(text: str, limit: int) -> tuple[str, ...]:
+    """A pure function of the text, and an expensive one: about 10-25 ms for a long note, holding
+    the GIL. The warm server's index pass reads every note whenever one changes, so without this
+    each edit stalled concurrent recalls for the length of a full scan."""
     out: list[str] = []
     seen: set[str] = set()
-    for m in _STATE_RE.finditer(text or ""):
+    for m in _STATE_RE.finditer(text):
         phrase = re.sub(r"\s+", " ", m.group(0)).strip()
         key = phrase.casefold()
         if key in seen:
@@ -80,7 +89,7 @@ def state_signals(text: str, *, limit: int = 6) -> list[str]:
         out.append(phrase)
         if len(out) >= limit:
             break
-    return out
+    return tuple(out)
 
 
 def _nested(meta: dict) -> dict:

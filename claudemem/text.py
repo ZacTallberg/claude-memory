@@ -74,13 +74,30 @@ def is_continuation_prompt(text: str) -> bool:
     return bool(_CONTINUATION.search(text or ""))
 
 
+_HARNESS_EVENTS = re.compile(
+    r"<(task-notification|system-reminder)\b[^>]*>.*?</\1>|"
+    r"^\[SYSTEM NOTIFICATION - NOT USER INPUT\].*?(?=<task-notification\b|\Z)",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE)
+
+
+def authored_prompt(text: str) -> str:
+    """The prompt without the harness's own event blocks.
+
+    A finished background task arrives through the same hook as a typed message. Its ids and file
+    paths match nothing by meaning, so searching for them only returns unrelated records.
+    """
+    return _HARNESS_EVENTS.sub(" ", text or "").strip()
+
+
 def should_recall(text: str, min_terms: int) -> bool:
     """Gate noise while never dropping a genuine continuation/resumption cue."""
+    text = authored_prompt(text)
     return meaningful_term_count(text) >= min_terms or is_continuation_prompt(text)
 
 
 def recall_query(text: str, cwd: str | None = None) -> str:
     """Expand context-dependent continuation cues into a useful semantic retrieval query."""
+    text = authored_prompt(text)
     if not is_continuation_prompt(text):
         return text
     project = ""
