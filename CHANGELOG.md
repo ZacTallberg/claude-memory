@@ -7,7 +7,8 @@
   about. Long notes are compared passage by passage, and word matches count by how rare the word is.
   On 70 labelled prompts from real sessions, 91% are now given a right note (the old code: 54%),
   the first note is right for 84% (was 31%), and 77% of the notes sent are right (was 24%). The
-  floors were tuned on these same prompts.
+  floors were tuned on these same prompts. On 45 others, scored afterwards, 41 are given a right note
+  (old: 30), the first is right for 38 (old: 17), and 57 of 72 notes sent are right (old: 54 of 180).
 - The folders a session's latest commands worked in count too: a note named after that project is
   given first. After a compaction, the summary stands in for the conversation it replaced.
 - A note is sent only when it stands clear of the others and is near in itself, so an unrelated
