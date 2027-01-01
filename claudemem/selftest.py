@@ -18,6 +18,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -813,6 +814,58 @@ def run_selftest(verbose: bool = True) -> bool:
     ctx.check("MCP writes preserve supersession and immediately quarantine contradictions",
               c_mcp_note_supersession)
 
+    def c_conversation():
+        import tempfile
+        from .conversation import recent
+        rows = [{"type": "user", "message": {"role": "user", "content": "an older question about gardens"}},
+                {"type": "user", "isMeta": True, "message": {"role": "user", "content": "machine text"}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": "The backup lives on the storage box."},
+                    {"type": "tool_use", "name": "Bash", "input":
+                         {"command": "cd C:/work/photos && ls C:\\\\work\\\\photos"}}]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "where are the backups"}]}},
+                {"type": "user", "message": {"role": "user", "content": "do it"}}]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "session.jsonl"
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n{\"broken", encoding="utf-8")
+            got = recent(str(path), "do it")
+            rows.append({"type": "user", "message": {"role": "user", "content":
+                         "This session is being continued from a previous conversation. ## Current Work\n"
+                         "Moving the photo library."}})
+            path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            after = recent(str(path), "go on")
+        ok = (got == {"user": ["where are the backups", "an older question about gardens"],
+                      "assistant": ["The backup lives on the storage box."], "places": []}
+              and after["assistant"] == [] and "photo library" in after["user"][0]
+              and recent(None) == {"user": [], "assistant": [], "places": []})
+        return ok, f"before={got} after_compaction={after['user']}"
+    ctx.check("the conversation before a prompt is read from both clients' transcripts", c_conversation)
+
+    def c_note_ranker():
+        from types import SimpleNamespace
+        from .note_ranker import NoteRanker
+        from .store.base import Fact
+        topics = ("kitchen paint", "bicycle chain", "garden fence", "piano tuning", "boiler valve",
+                  "camera lens", "bread oven", "tent poles", "river ferry", "chess clock",
+                  "storage box backups")
+        facts = [Fact(id=i, path=f"{i}.md", project="x", name=t.replace(" ", "-"), title=t,
+                      description=f"How the {t} is kept.", type="project", tags=[],
+                      origin_session_id=None, body=f"Everything known about the {t}.")
+                 for i, t in enumerate(topics)]
+        ranker = NoteRanker(cfg, SimpleNamespace(list_facts=lambda: facts),
+                            NullEmbeddingProvider(cfg.embeddings.dim))
+
+        def sent(prompt, **context):
+            return [r.fact.title for r in ranker.choose(ranker.rank(prompt, context), 4)]
+
+        alone = sent("do it")
+        told = sent("do it", assistant=["The storage box backups run tonight."])
+        other = sent("who won the match yesterday")
+        return (alone == [] and told == ["storage box backups"] and other == [],
+                f"alone={alone} with_conversation={told} unrelated={other}")
+    ctx.check("notes follow the conversation, and an unrelated prompt is given none", c_note_ranker)
+
     # -- meaningful_term_count gating ---------------------------------------
     def c_terms():
         from .text import meaningful_term_count, recall_query, should_recall
@@ -1095,6 +1148,23 @@ def run_selftest(verbose: bool = True) -> bool:
                 f"len={len(text)}")
     ctx.check("unify formats a <memory-map> of titles", c_unify_format)
 
+    def c_unify_listed():
+        from .recall_format import format_unify
+        from .store.base import Fact
+
+        def note(i, project, title, when):
+            return Fact(id=i, path=f"C:/n/{title}.md", project=project, name=title, title=title,
+                        description="", type="project", tags=[], origin_session_id=None, body="",
+                        mtime=when)
+        tmap = {"aaa": [note(1, "aaa", "old-one", 1)], "zzz": [note(2, "zzz", "new-one", 9)],
+                "here": [note(3, "here", "mine", 0), note(4, "here", "indexed", 5)]}
+        text = format_unify(tmap, cfg, listed={"c:/n/indexed.md"}, project="here")
+        places = [text.find(t) for t in ("mine", "new-one", "old-one")]
+        return (places == sorted(places) and min(places) > 0 and "indexed" not in text
+                and "1 more are already listed" in text, f"order={places}")
+    ctx.check("unify map: this project, then newest; nothing the session already lists",
+              c_unify_listed)
+
     def c_unify_overflow():
         from .recall_format import format_unify
         from .store.base import Fact
@@ -1170,7 +1240,8 @@ def run_selftest(verbose: bool = True) -> bool:
 
     # -- machine-wide hooks activate outside legacy workspace roots ----------
     def c_recall_machine_wide():
-        event = {"prompt": real_q, "cwd": "C:/Windows/Temp", "session_id": "selftest-live"}
+        event = {"prompt": real_q, "cwd": "C:/Windows/Temp",
+                 "session_id": f"selftest-elsewhere-{time.time()}"}
         out = _run_hook("recall.py", event)
         return bool(out.strip()), "context emitted outside legacy C:/code root"
     if n_chunks == 0 and n_facts == 0:

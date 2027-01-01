@@ -160,7 +160,7 @@ min_interval_hours = 24       # bound formation work
 candidate_cap = 15            # review candidates only; never auto-accept notes
 
 [recall]                     # hot path
-top_k = 6                    # max distinct-session snippets injected
+top_k = 6                    # transcript results for searches you ask for
 bm25_k = 40
 vector_k = 40
 rrf_k = 60                   # RRF constant
@@ -169,7 +169,12 @@ max_chars = 8000             # stay well under the 10k additionalContext cap
 recency_half_life_days = 45  # recency decay weight
 snippet_chars = 600          # per-snippet truncation
 include_facts = true         # also surface relevant curated notes
-facts_k = 4
+facts_k = 4                  # at most this many notes for one prompt
+note_floor = 2.8             # standard deviations above the other notes
+note_gap = 1.2               # and how far behind the best one
+note_nearness = 0.68         # cosine its best passage needs (bge-small-en)
+answers_k = 2                # earlier replies shown for a prompt
+answer_floor = 2.0           # cross-encoder logit an earlier reply needs
 
 [unify]                      # session start
 max_facts = 300              # attempt the complete catalog; character cap remains authoritative

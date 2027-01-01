@@ -46,10 +46,12 @@ def cmd_query(args):
 
 
 def cmd_facts(args):
-    from .retriever import Retriever
+    from .note_ranker import NoteRanker
+    from .providers.embeddings import get_embedding_provider
     cfg, store = _store_and_cfg()
-    r = Retriever(cfg, store)
-    for f in r.search_facts(args.topic, k=args.k):
+    notes = NoteRanker(cfg, store, get_embedding_provider(cfg))
+    notes.refresh()
+    for f in notes.search(args.topic, args.k):
         print(f"[{f.type}] {f.title}  ({f.project})")
         print(f"    {f.description}")
         if args.full:

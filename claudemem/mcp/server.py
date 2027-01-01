@@ -37,7 +37,7 @@ from claudemem.memory_types import (MEMORY_KINDS, find_claim_conflicts,
                                     normalize_memory_metadata)
 from claudemem.note_io import atomic_write_text
 from claudemem.paths import (canonical_memory_root, is_curated_note_path, iter_memory_dirs,
-                             memory_write_roots, project_from_cwd, project_identity,
+                             memory_write_roots, project_from_cwd,
                              safe_under)
 from claudemem.subject import authorship
 from claudemem.providers.embeddings import NullEmbeddingProvider
@@ -315,12 +315,11 @@ def recall(prompt: str, session_id: str | None = None, cwd: str | None = None) -
                 "n_facts": int(warm.get("n_facts") or 0), "chars": len(text),
                 "request_id": request_id}
     ret = _ret()
-    results = ret.search(p, tier="hot", exclude_session=session_id,
-                         k=cfg.recall.top_k, do_rerank=False)
-    facts = (ret.search_facts(p, cfg.recall.facts_k, qvec=None, automatic=True,
-                              project=project_from_cwd(cwd),
-                              project_labels=project_identity(cwd))
-             if cfg.recall.include_facts else [])
+    from claudemem.note_ranker import NoteRanker
+    from claudemem.prompt_recall import recall_for_prompt
+    found = recall_for_prompt(cfg, ret, NoteRanker(cfg, _store(), ret.embedder), p, cwd=cwd,
+                              session_id=session_id)
+    results, facts = found.answers, found.notes
     text = format_recall(results, facts, cfg, request_id=request_id)
     try:
         _store().log_injection(
@@ -330,7 +329,7 @@ def recall(prompt: str, session_id: str | None = None, cwd: str | None = None) -
                      "failure_reason": failure_reason, "retrieval_mode": "keyword-only",
                      "vector_used": False,
                      "chunk_ids": [result.chunk.id for result in results],
-                     "fact_ids": [fact.id for fact in facts]},
+                     "fact_ids": [note.fact.id for note in facts]},
         )
     except Exception:
         pass

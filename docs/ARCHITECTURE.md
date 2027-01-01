@@ -125,13 +125,32 @@ return ranked candidate lists; that keeps both the Postgres and SQLite stores si
 ranking logic in one testable place. Recency decay and per-session dedupe run after fusion so old or
 repetitive sessions don't crowd out fresh, distinct context.
 
+### 3.1b What a prompt is given
+`claudemem/prompt_recall.py` builds the answer for the warm server, the keyword fallback and the MCP
+tool alike.
+
+- **The question** is the prompt, the conversation before it and the project folders the latest
+  commands named (`conversation.py`, read from the tail of the session's transcript by the hook).
+- **Notes** are ranked by `note_ranker.py`: the nearest passage of each note, and word matches
+  weighted by rarity, for the prompt alone and for the whole question. Passage vectors are kept in
+  memory and cached in `data/note-passages.npz`, keyed by text; only new text is embedded. The first
+  build runs on a background thread and ranking goes by words until it is ready.
+- **What is sent** has to stand clear of the other notes (`note_floor`, `note_gap`) and be near in
+  itself (`note_nearness`). The notes that qualify are decided first and those the session already
+  holds are removed after, so a long session is not fed ever weaker notes.
+- **Past sessions** are quoted only when an earlier reply answers the prompt: at most `answers_k`,
+  each above `answer_floor` on the cross-encoder, which scores five short excerpts.
+
+The floors were set on labelled prompts from real sessions. `note_nearness` belongs to
+bge-small-en; with another embedding model it is not applied.
+
 ### 3.2 Warm-server hot path
 The recall hook fires on every meaningful/continuation prompt with an 8s client budget and a 6s
 server deadline, on a CPU-only box. Cold-loading the
 ONNX embedder per prompt would blow that budget. So the dashboard process doubles as a **warm server**
 that keeps the embedder and store connection hot; the hook reuses that warmth. The reranker (a heavier
-cross-encoder) is therefore kept **off the hot path** by default and reserved for the dashboard and
-`mem query --rerank`, where latency is acceptable.
+cross-encoder) scores only five short excerpts there; full reranking is reserved for the dashboard
+and `mem query --rerank`, where latency is acceptable.
 
 The ONNX lane is serialized to avoid CPU oversubscription but scheduled by priority: query waiters
 jump ahead of document indexing, and document embedding is microbatched so an index pass yields every

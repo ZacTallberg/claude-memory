@@ -124,6 +124,16 @@ class RecallCfg:
     # Knowledge-feed records (claudemem/knowledge_feed.py) given their own slots in recall when
     # the feed's publisher has handed per-prompt delivery to local memory (feed_owner()).
     feeds_k: int = 4
+    # A note is delivered when it scores this many standard deviations above the other notes, and
+    # within note_gap of the best one (claudemem/note_ranker.py).
+    note_floor: float = 2.8
+    note_gap: float = 1.2
+    # Cosine a note's best passage needs, for bge-small-en: unrelated questions reach 0.64, and
+    # questions about real work start at 0.69 (measured 2026-12-31).
+    note_nearness: float = 0.68
+    # Earlier replies worth showing for a prompt, and the cross-encoder logit that earns a place.
+    answers_k: int = 2
+    answer_floor: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -376,7 +386,12 @@ def load_config() -> Config:
                          facts_k=int(rc["facts_k"]),
                          min_rerank_score=float(rc["min_rerank_score"]),
                          stale_days=max(0.0, float(rc.get("stale_days", 7.0))),
-                         feeds_k=max(0, int(rc.get("feeds_k", 4)))),
+                         feeds_k=max(0, int(rc.get("feeds_k", 4))),
+                         note_floor=float(rc.get("note_floor", 2.8)),
+                         note_gap=max(0.0, float(rc.get("note_gap", 1.2))),
+                         note_nearness=float(rc.get("note_nearness", 0.68)),
+                         answers_k=max(0, int(rc.get("answers_k", 2))),
+                         answer_floor=float(rc.get("answer_floor", 2.0))),
         observer=ObserverCfg(
             enabled=_b(ob["enabled"]), base_url=str(ob["base_url"]).rstrip("/"),
             model=str(ob["model"]), api_key_env=str(ob["api_key_env"]),

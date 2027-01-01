@@ -66,7 +66,8 @@ HOOK_TEXT_CEILING = 9200
 def format_recall(results, facts, cfg: Config, request_id: str | None = None,
                   partiality: object = None, blocks: dict | None = None,
                   held: list | None = None, feeds: list | None = None) -> str:
-    """results: objects with .chunk (Chunk) and .score (float). facts: list[Fact].
+    """results: objects with .chunk (Chunk) and .score (float). facts: notes, either bare or
+    ranked (note_ranker.Ranked), which also carry the passage that matched.
 
     ``blocks``, when given, is filled with {receipt key: the exact rendered text of that
     record}, so the caller can record only the records whose block survived every cap.
@@ -91,12 +92,13 @@ def format_recall(results, facts, cfg: Config, request_id: str | None = None,
     # until 2026-09-10 eight transcript snippets could fill the budget and silently drop every
     # note (measured: n_facts=6, none injected). Transcripts get what remains.
     facts_block = ""
-    if facts or held:
+    if facts:
         lines = ['<curated-notes trust="your-own-notes">',
                  "Your own curated memory notes relevant to this prompt:"]
-        for f in facts:
+        for note in facts:
+            f, passage = getattr(note, "fact", note), getattr(note, "passage", "")
             start = len(lines)
-            desc = redact_secrets(f.description)[0] if f.description else snippet(f.body, 140)
+            desc = snippet(f.description, 500) if f.description else snippet(f.body, 140)
             lines.append(f"- [{f.type}] {f.title} — {desc}")
             # Every note dates itself; a state claim says STATE and prints its check (or that it
             # has none). The reader acts on the check, never on the claim (2026-09-10).
@@ -107,6 +109,8 @@ def format_recall(results, facts, cfg: Config, request_id: str | None = None,
             prov = provenance_label(f)
             if prov:
                 lines.append(prov)
+            if passage:
+                lines.append(f"  the part that fits: {snippet(passage, 480)}")
             if f.path:
                 lines.append(f"  full note: {f.path}")
             if blocks is not None:
@@ -183,67 +187,91 @@ def format_recall(results, facts, cfg: Config, request_id: str | None = None,
     return out[:budget]
 
 
-def format_unify(titles_map: dict, cfg: Config, pending_promotions: int = 0) -> str:
-    """titles_map: project -> list[Fact]. Emits a compact titles-only cross-folder map."""
-    if not titles_map:
-        return ""
+def listed_notes(cwd: str | None, transcript_path: str | None, cfg: Config) -> set[str]:
+    """Paths of the notes a Claude session already has in front of it: those its own MEMORY.md
+    links, which Claude Code loads by itself. Other clients do not load that file."""
+    import re
+    from pathlib import Path
+    if not cwd:
+        return set()
+    try:
+        home = Path(cfg.scope.claude_projects_dir)
+        if transcript_path and home.resolve() not in Path(transcript_path).resolve().parents:
+            return set()
+        folder = home / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / "memory"
+        index = (folder / "MEMORY.md").read_text(encoding="utf-8").split("\n")[:200]
+    except (OSError, ValueError):
+        return set()
+    return {str(folder / name).casefold()
+            for name in re.findall(r"\]\(([^)/\\]+\.md)\)", "\n".join(index))}
+
+
+_KINDS = ("user", "feedback", "project", "reference")
+
+
+def format_unify(titles_map: dict, cfg: Config, pending_promotions: int = 0,
+                 listed: set[str] | None = None, project: str | None = None) -> str:
+    """titles_map: project -> list[Fact]. A compact titles-only map of every note the session does
+    not already list: this project first, then the others by when they were last written to."""
+    listed = listed or set()
     total = sum(len(v) for v in titles_map.values())
+    groups: dict[str, list] = {}
+    for name, facts in titles_map.items():
+        for f in facts:
+            if str(f.path or "").casefold() not in listed:
+                groups.setdefault(f.type if cfg.unify.group_by == "type" else name, []).append(f)
+    unlisted = sum(len(v) for v in groups.values())
+    if not unlisted:
+        return ""
     lines = ['<memory-map trust="your-own-notes">',
-             "What you've recorded across this machine (titles only — pull a full note via the "
-             'memory tools/dashboard or `mem facts "<topic>"`).']
-    count = 0
-    cap = cfg.unify.max_facts
-    char_cap = 9500
+             "What you've recorded across this machine (titles only; notes that fit a prompt are "
+             'given with it. Look one up with the memory tools or `mem facts "<topic>"`).']
+    if total > unlisted:
+        lines.append(f"{total - unlisted} more are already listed in this project's MEMORY.md.")
+    count, cap, char_cap = 0, cfg.unify.max_facts, 9500
 
-    def fits(*candidate: str) -> bool:
-        # Reserve room for a truthful truncation marker and a well-formed closing tag.
-        return len("\n".join([*lines, *candidate])) <= char_cap - 220
+    def written(f) -> float:
+        try:
+            return float(f.mtime or 0)
+        except (TypeError, ValueError):
+            return 0.0
 
-    if cfg.unify.group_by == "type":
-        by_type: dict[str, list] = {}
-        for facts in titles_map.values():
-            for f in facts:
-                by_type.setdefault(f.type, []).append(f)
-        groups = sorted(by_type.items())
-        for gname, facts in groups:
-            if count >= cap:
-                break
-            header = f"## {gname} ({len(facts)})"
-            if not fits(header):
-                break
-            lines.append(header)
-            for f in facts:
-                if count >= cap:
-                    break
-                item = f"- [{f.project}] {f.title}"
-                if not fits(item):
-                    break
-                lines.append(item)
-                count += 1
-    else:
-        for project, facts in sorted(titles_map.items()):
-            if count >= cap:
-                break
-            header = f"## {project} ({len(facts)})"
-            if not fits(header):
-                break
-            lines.append(header)
-            for f in facts:
-                if count >= cap:
-                    break
-                item = f"- [{f.type}] {f.title}"
-                if not fits(item):
-                    break
-                lines.append(item)
-                count += 1
+    def order(item):
+        name, facts = item
+        return (str(name).casefold() != str(project or "").casefold(),
+                -max(written(f) for f in facts), str(name))
 
-    if count < total:
-        lines.append(f"TRUNCATED: {count}/{total} facts shown — {total - count} more exist; "
+    def room() -> int:
+        # Room for a truthful truncation marker and a well-formed closing tag.
+        return char_cap - 420 - sum(len(x) + 1 for x in lines)
+
+    for name, facts in sorted(groups.items(), key=order):
+        header = f"## {name} ({len(facts)})"
+        if count >= cap or room() < len(header) + 60:
+            break
+        lines.append(header)
+        kinds: dict[str, list] = {}
+        for f in facts:
+            label = f.project if cfg.unify.group_by == "type" else f.type
+            kinds.setdefault(label, []).append(f)
+        for label in sorted(kinds, key=lambda x: (_KINDS.index(x) if x in _KINDS else 9, x)):
+            line = f"- [{label}] "
+            shown = 0
+            for f in sorted(kinds[label], key=written, reverse=True):
+                piece = (" · " if shown else "") + str(f.title)
+                if count >= cap or room() < len(line) + len(piece):
+                    break
+                line, shown, count = line + piece, shown + 1, count + 1
+            if shown:
+                lines.append(line)
+
+    if count < unlisted:
+        lines.append(f"TRUNCATED: {count}/{unlisted} titles shown — {unlisted - count} more exist; "
                      'find them with `mem facts "<topic>"` (never assume this map is complete).')
     if pending_promotions:
         promotion = (f"{pending_promotions} auto-mined promotion candidate(s) await review — "
                      "accept/reject in the local memory dashboard (http://127.0.0.1:7777).")
-        if fits(promotion):
+        if len("\n".join([*lines, promotion])) <= char_cap - 20:
             lines.append(promotion)
     lines.append("</memory-map>")
     return "\n".join(lines)

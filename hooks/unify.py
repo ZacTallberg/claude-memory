@@ -19,6 +19,7 @@ def main() -> None:
     cwd = ev.get("cwd")
     session_id = ev.get("session_id")
     source = ev.get("source")
+    transcript_path = ev.get("transcript_path")
 
     from claudemem.config import load_config
     from claudemem.paths import in_scope, killed
@@ -40,6 +41,7 @@ def main() -> None:
     _ensure_server(cfg)
     request_id = uuid.uuid4().hex
     res = call_server("/api/unify", {"cwd": cwd, "session_id": session_id, "source": source,
+                                     "transcript_path": transcript_path,
                                      "request_id": request_id},
                       timeout=cfg.delivery.client_timeout_seconds)
     if res is not None and not any(res.get(key) for key in ("timeout", "shed", "error")):
@@ -57,7 +59,7 @@ def main() -> None:
         write_health(source="server", chars=len(text))
         return
 
-    _local(cfg, session_id)
+    _local(cfg, session_id, cwd, transcript_path)
 
 
 def _ensure_server(cfg) -> None:
@@ -111,8 +113,9 @@ def _ensure_server(cfg) -> None:
         pass
 
 
-def _local(cfg, session_id: str | None) -> None:
-    from claudemem.recall_format import format_unify
+def _local(cfg, session_id: str | None, cwd: str | None, transcript_path: str | None) -> None:
+    from claudemem.paths import project_from_cwd
+    from claudemem.recall_format import format_unify, listed_notes
     from claudemem.store.factory import get_store
 
     store = get_store(cfg)
@@ -121,7 +124,9 @@ def _local(cfg, session_id: str | None) -> None:
         pending = len(store.list_promotions("pending"))
     except Exception:
         pending = 0
-    text = format_unify(tmap, cfg, pending_promotions=pending)
+    text = format_unify(tmap, cfg, pending_promotions=pending,
+                        listed=listed_notes(cwd, transcript_path, cfg),
+                        project=project_from_cwd(cwd))
     total = sum(len(v) for v in tmap.values())
     write_health(source="local-fallback", backend=type(store).__name__,
                  facts_total=total, facts_shown=min(total, cfg.unify.max_facts),

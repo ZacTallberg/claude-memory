@@ -68,7 +68,7 @@ min_interval_hours = 24
 candidate_cap = 15
 
 [recall]                    # hot path (UserPromptSubmit)
-top_k = 6
+top_k = 6                   # transcript results for searches you ask for
 bm25_k = 40
 vector_k = 40
 rrf_k = 60
@@ -77,7 +77,12 @@ max_chars = 8000
 recency_half_life_days = 45
 snippet_chars = 600
 include_facts = true
-facts_k = 4
+facts_k = 4                 # at most this many notes for one prompt
+note_floor = 2.8            # standard deviations a note must stand above the rest to be sent
+note_gap = 1.2              # and how far behind the best one it may be
+note_nearness = 0.68        # cosine its best passage needs (bge-small-en only)
+answers_k = 2               # earlier replies shown for a prompt
+answer_floor = 2.0          # cross-encoder logit an earlier reply needs
 # Cross-encoder logit below which a reranked hit does not earn a slot in the prompt. A ms-marco
 # logit is positive when the passage actually answers the query, so 0.0 drops hits the reranker
 # itself judged irrelevant. Found 2026-08-13: queries were delivering 8/8 results at scores of

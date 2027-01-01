@@ -21,10 +21,11 @@ from claudemem.facts import load_note, load_notes
 from claudemem.log import get_logger
 from claudemem.memory_types import find_claim_conflicts
 from claudemem.paths import (is_curated_note_path, killed, project_from_cwd,
-                             project_identity, set_killed)
-from claudemem.recall_format import format_recall, format_unify
+                             set_killed)
+from claudemem.prompt_recall import recall_for_prompt, worth_asking
+from claudemem.recall_format import format_recall, format_unify, listed_notes
 from claudemem.security import redact_secrets
-from claudemem.text import human_age, recall_query, should_recall, snippet
+from claudemem.text import human_age, snippet
 
 log = get_logger(__name__)
 
@@ -158,6 +159,7 @@ def start_index_job(*, full: bool = False, promote: bool = False,
             _push(f"index started [{reason}]{suffix}")
             run_index(st.cfg, st.store, full=full, progress=_push,
                       only_provider=only_provider)
+            st.notes.refresh()
             if promote:
                 from claudemem.promote import mine_candidates
                 drafted = mine_candidates()
@@ -247,13 +249,15 @@ async def api_recall(req: Request):
     prompt = (body.get("prompt") or "")
     session_id = body.get("session_id")
     request_id = str(body.get("request_id") or "")[:64]
-    if not should_recall(prompt, cfg.recall.min_terms):
+    context = body.get("context") if isinstance(body.get("context"), dict) else {}
+    context = {side: [str(t)[:600] for t in (context.get(side) or [])[:12]]
+               for side in ("user", "assistant", "places")}
+    if not worth_asking(prompt, context, cfg.recall.min_terms):
         return {"additionalContext": "", "n_recalled": 0, "n_facts": 0,
                 "retrieval_mode": "skipped"}
-    query = recall_query(prompt, body.get("cwd"))
 
     def work():
-        from claudemem.receipts import chunk_key, fact_key, load as load_receipt
+        from claudemem.receipts import load as load_receipt
 
         t0 = time.time()
         clock = [time.perf_counter()]
@@ -264,47 +268,26 @@ async def api_recall(req: Request):
             trace[name] = int((now - clock[0]) * 1000)
             clock[0] = now
 
-        qv = st.retriever.embed_query(query)  # embed once, reuse for chunks + facts
-        mark("embed_ms")
-        mode = "hybrid" if qv else "keyword-only"
-        # What this session already holds is not sent again. Ask for twice the slots so the
-        # ones freed by the receipt are filled by the next-best records rather than left empty.
-        held_keys = load_receipt(session_id)
-        # Transcripts are NEVER cross-encoded on the prompt path: 30 passages of up to 2,000
-        # chars cost 2.6-3.6 s on this CPU and were the whole of the measured 7.0 s p50. The
-        # prompt-path rerank is the short-field note rerank below (reranker.hot_path).
-        results = st.retriever.search(query, tier="hot", exclude_session=session_id,
-                                      k=cfg.recall.top_k * 2, qvec=qv, do_rerank=False)
-        results = [r for r in results if chunk_key(r.chunk) not in held_keys][:cfg.recall.top_k]
-        mark("chunks_ms")
-        facts, held = [], []
-        if cfg.recall.include_facts:
-            ranked = st.retriever.search_facts(
-                query, cfg.recall.facts_k * 2, qvec=qv, automatic=True,
-                project=project_from_cwd(body.get("cwd")),
-                project_labels=project_identity(body.get("cwd")),
-                rerank_short=cfg.reranker.hot_path)
-            facts = [f for f in ranked if fact_key(f) not in held_keys][:cfg.recall.facts_k]
-            held = [f for f in ranked if fact_key(f) in held_keys][:cfg.recall.facts_k]
-        mark("notes_ms")
-        from claudemem.knowledge_feed import owned_feed_records
-        feeds, feed_owner = owned_feed_records(st.retriever, query, qv, held_keys, cfg)
-        mark("feeds_ms")
+        found = recall_for_prompt(cfg, st.retriever, st.notes, prompt, context=context,
+                                  cwd=body.get("cwd"), session_id=session_id,
+                                  held_keys=load_receipt(session_id), mark=mark)
+        mode = "hybrid" if found.vector_used else "keyword-only"
         blocks: dict = {}
-        text = format_recall(results, facts, cfg, request_id=request_id, blocks=blocks,
-                             held=held, feeds=feeds)
+        text = format_recall(found.answers, found.notes, cfg, request_id=request_id,
+                             blocks=blocks, held=found.held, feeds=found.feeds)
         mark("format_ms")
         latency = int((time.time() - t0) * 1000)
         # Do not put telemetry writes on the prompt path. Completion and client delivery remain
         # separate counters in /healthz; the hook receipt is the only durable injection row.
         _last_retrieval.update(mode=mode, ts=time.time(), latency_ms=latency,
                                completed=int(_last_retrieval.get("completed") or 0) + 1)
-        return {"additionalContext": text, "n_recalled": len(results), "n_facts": len(facts),
-                "n_feeds": len(feeds), "feed_owner": feed_owner,
-                "latency_ms": latency, "retrieval_mode": mode, "vector_used": bool(qv),
-                "chunk_ids": [result.chunk.id for result in results],
-                "fact_ids": [fact.id for fact in facts],
-                "n_held": len(held), "receipt_blocks": blocks,
+        return {"additionalContext": text, "n_recalled": len(found.answers),
+                "n_facts": len(found.notes), "n_withheld": found.withheld,
+                "n_feeds": len(found.feeds), "feed_owner": found.feed_owner,
+                "latency_ms": latency, "retrieval_mode": mode, "vector_used": found.vector_used,
+                "chunk_ids": [r.chunk.id for r in found.answers],
+                "fact_ids": [r.fact.id for r in found.notes],
+                "n_held": len(found.held), "receipt_blocks": blocks,
                 "phases": {k: v for k, v in trace.items() if not k.startswith("_")},
                 "request_id": request_id}
 
@@ -365,11 +348,13 @@ async def api_unify(req: Request):
     def work():
         t0 = time.time()
         tmap = st.store.facts_titles_map()
+        known = listed_notes(body.get("cwd"), body.get("transcript_path"), cfg)
         try:
             pending = len(st.store.list_promotions("pending"))
         except Exception:
             pending = 0
-        text = format_unify(tmap, cfg, pending_promotions=pending)
+        text = format_unify(tmap, cfg, pending_promotions=pending, listed=known,
+                            project=project_from_cwd(body.get("cwd")))
         return {"additionalContext": text, "n_facts": sum(len(v) for v in tmap.values()),
                 "latency_ms": int((time.time() - t0) * 1000)}
 
@@ -399,7 +384,7 @@ async def api_mcp_search(req: Request):
                 do_rerank=rerank, qvec=qvec,
             )
         if kind in ("all", "facts"):
-            facts = st.retriever.search_facts(query, k, qvec=qvec)
+            facts = st.notes.search(query, k)
         return {"query": query, "results": [_mcp_result(x) for x in results],
                 "facts": [_mcp_fact(f) for f in facts], "retrieval_mode": mode,
                 "vector_used": bool(qvec)}
@@ -459,7 +444,7 @@ async def api_search(q: str = Query(""), kind: str = Query("all"),
             res = st.retriever.search(q, tier=("full" if rerank else "hot"), k=k, do_rerank=rerank, qvec=qv)
             results = [_result_json(x) for x in res]
         if kind in ("all", "facts"):
-            facts = [_fact_brief(f) for f in st.retriever.search_facts(q, k, qvec=qv)]
+            facts = [_fact_brief(f) for f in st.notes.search(q, k)]
         return {"results": results, "facts": facts, "timing_ms": int((time.time() - t0) * 1000)}
 
     return await asyncio.to_thread(work)
