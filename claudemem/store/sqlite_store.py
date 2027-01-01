@@ -1020,6 +1020,11 @@ class SqliteStore(Store):
             return [dict(r) for r in self._conn.execute(
                 "SELECT ts,value,run_id,details FROM metrics WHERE metric=? ORDER BY ts", (metric,))]
 
+    def metric_days(self, metric) -> list[dict]:
+        return [dict(r) for r in self._read_conn().execute(
+            "SELECT max(ts) AS ts, value FROM metrics WHERE metric=? GROUP BY substr(ts,1,10) "
+            "ORDER BY ts", (metric,))]
+
     # ---- misc ----
     def counts(self) -> dict:
         with self._locked():

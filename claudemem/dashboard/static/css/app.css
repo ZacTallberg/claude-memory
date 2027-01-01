@@ -384,6 +384,7 @@ body::after {
 .hit.fact::before { background: var(--green); }
 .hit:hover { border-color: var(--bg-4); background: var(--bg-3); transform: translateX(2px); }
 .hit:hover::before { opacity: 0.8; }
+.hit + .hit, template + .hit { margin-top: 0.6rem; }
 .hit .row { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.35rem; flex-wrap: wrap; }
 .hit .t { font-size: var(--t-1); font-weight: 600; color: var(--ink-0); cursor: pointer; }
 .hit.fact .t:hover { color: var(--gold-soft); }
@@ -606,6 +607,29 @@ table.audit tr.fresh { animation: flash 1.4s var(--ease-out); }
 
 @media (max-width: 720px) {
   .app { grid-template-columns: 1fr; }
-  .sidebar { display: none; }
+  .app { grid-template-rows: minmax(0, 1fr) auto; }
+  .sidebar {
+    order: 2; padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+    border-right: 0; border-top: 1px solid var(--line); background: var(--bg-1);
+  }
+  .brand, .sidebar-foot, .nav-item .kbd, .nav-item.active::before { display: none; }
+  .nav { flex-direction: row; gap: 2px; overflow: visible; }
+  .nav-item {
+    flex: 1 1 0; min-width: 0; flex-direction: column; gap: 3px; min-height: 48px;
+    justify-content: center; padding: 4px 0; font-size: 0.6rem; text-align: center;
+  }
+  .nav-item svg { display: block; width: 20px; height: 20px; }
+  .search-hero h2 { font-size: var(--t-3); line-height: 1.2; }
   .content, .topbar { padding-left: var(--s-2); padding-right: var(--s-2); }
+  .searchbar .timing { display: none; }
+  .searchbar input { min-width: 0; font-size: 1rem; }
+  .section-title { flex-wrap: wrap; }
+  .section-title h2 { line-height: 1.2; }
+  table.audit, table.audit tbody { display: block; }
+  table.audit thead { display: none; }
+  table.audit tr { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 12px 14px; border-bottom: 1px solid var(--line-soft); }
+  table.audit td { padding: 0; border: 0; }
+  table.audit td:nth-child(3) { flex-basis: 100%; }
+  table.audit .excerpt { max-width: none; }
+  table.audit td[data-k]::before { content: attr(data-k) " "; color: var(--ink-3); }
 }

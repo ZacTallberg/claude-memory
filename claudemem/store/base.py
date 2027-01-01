@@ -167,6 +167,10 @@ class Store(ABC):
     @abstractmethod
     def metric_series(self, metric: str) -> list[dict]: ...
 
+    def metric_days(self, metric: str) -> list[dict]:
+        """The last value of each day. Counts are recorded every minute, far finer than a chart."""
+        return list({str(r["ts"])[:10]: r for r in self.metric_series(metric)}.values())
+
     # --- misc ---
     @abstractmethod
     def counts(self) -> dict:

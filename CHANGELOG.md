@@ -5,8 +5,9 @@
 - Notes for a prompt are now chosen from the prompt **and the conversation before it**, read from the
   tail of the session's transcript. Most prompts ("do it", "is it fixed?") do not say what they are
   about. Long notes are compared passage by passage, and word matches count by how rare the word is.
-  On 70 labelled prompts from real sessions the right note came first for 87% (was 37%) and was among
-  the first four for all of them (was 50%).
+  On 70 labelled prompts from real sessions, 91% are now given a right note (the old code: 54%),
+  the first note is right for 84% (was 31%), and 77% of the notes sent are right (was 24%). The
+  floors were tuned on these same prompts.
 - The folders a session's latest commands worked in count too: a note named after that project is
   given first. After a compaction, the summary stands in for the conversation it replaced.
 - A note is sent only when it stands clear of the others and is near in itself, so an unrelated
@@ -20,6 +21,9 @@
   right note first (was 15).
 - The session-start map leaves out notes that the project's own MEMORY.md already lists, puts this
   project first and the rest newest first, and fits several times more titles in the same space.
+- Dashboard: a menu on phones (there was none), charts that draw at once (they were sent one point a
+  minute for months), a readable graph, the true number of pending candidates, and a memory switch
+  that is on when memory is on.
 - The notice about project-scoped notes appears only when a note was really withheld.
 
 - Recall no longer derives staleness labels on the prompt path. The index pass fills them in on rows

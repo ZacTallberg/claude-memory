@@ -520,7 +520,7 @@ async def api_metrics():
     st = get_state()
     out = {}
     for m in ("chunks", "chunks_embedded", "facts", "sources", "recall_at_k"):
-        out[m] = [{"ts": str(r["ts"]), "value": r["value"]} for r in st.store.metric_series(m)]
+        out[m] = [{"ts": str(r["ts"]), "value": r["value"]} for r in st.store.metric_days(m)]
     return out
 
 

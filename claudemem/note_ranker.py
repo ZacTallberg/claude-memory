@@ -10,9 +10,9 @@ best one (``recall.note_gap``). Nothing stands clear of the rest when nothing fi
 nothing is sent. Some note is always the nearest, even to a question about the weather, so a note
 must also be near in itself (``recall.note_nearness``) or, without a model, share two words.
 
-Measured on 70 labelled prompts from real sessions (2026-12-31): the right note
-came first for 37% of prompts when one vector per note was compared with the prompt alone, and for
-89% with this.
+Measured on 70 labelled prompts from real sessions (2026-12-31), the same ones the floors were set
+on: 91% are given a right note, against 54% when each note was one vector compared with the prompt
+alone and four were always sent.
 """
 from __future__ import annotations
 

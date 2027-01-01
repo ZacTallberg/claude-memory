@@ -54,7 +54,7 @@ function hub() {
     allNotes: [], noteType: null, note: null,
 
     /* graph */
-    graph: {}, graphFilter: [], _cy: null, hasCyto: false,
+    graph: {}, graphShown: 0, graphFilter: [], _cy: null, hasCyto: false,
 
     /* metrics */
     metrics: {}, hasECharts: false, _charts: {},
@@ -265,12 +265,20 @@ function hub() {
       const el = document.getElementById("cy");
       if (!el) return;
       const keep = new Set(this.graph.nodes.filter((n) => this.graphFilter.includes(n.type)).map((n) => n.id));
-      const nodes = this.graph.nodes
+      let nodes = this.graph.nodes
         .filter((n) => keep.has(n.id))
-        .map((n) => ({ data: { id: n.id, label: n.label, type: n.type, group: n.group } }));
+        .map((n) => ({ data: { id: n.id, label: n.label, type: n.type, group: n.group, links: 0 } }));
       const edges = this.graph.edges
         .filter((e) => keep.has(e.source) && keep.has(e.target))
         .map((e, i) => ({ data: { id: "e" + i, source: e.source, target: e.target, kind: e.kind } }));
+
+      const byId = new Map(nodes.map((n) => [n.data.id, n.data]));
+      edges.forEach((e) => { byId.get(e.data.source).links++; byId.get(e.data.target).links++; });
+      // Much-linked notes are larger and are named first; a name is shown only where it covers no
+      // other, so zooming in shows more. Notes without a link have no place in a picture of links.
+      nodes = nodes.filter((n) => n.data.links);
+      this.graphShown = nodes.length;
+      const size = (n) => 14 + Math.min(40, n.data("links") * 2);
 
       if (this._cy) { this._cy.destroy(); this._cy = null; }
       this._cy = window.cytoscape({
@@ -280,15 +288,16 @@ function hub() {
         style: [
           { selector: "node", style: {
               "background-color": (n) => this.typeColor(n.data("type")),
-              "label": "data(label)", "color": "#c3cbdb", "font-size": 9,
-              "font-family": "Inter, sans-serif", "text-wrap": "wrap", "text-max-width": 110,
+              "color": "#e6eaf3",
+              "font-family": "Inter, sans-serif", 
               "text-valign": "bottom", "text-margin-y": 5,
-              "width": 18, "height": 18, "border-width": 2, "border-color": "#0e1117",
+              "width": size, "height": size, "border-width": 2, "border-color": "#0e1117",
               "text-outline-color": "#0a0c10", "text-outline-width": 2,
               "transition-property": "width height border-color", "transition-duration": "120ms",
             } },
+          { selector: "node.named", style: { "label": "data(label)", "z-index": 10 } },
           { selector: "node[type='missing']", style: { "background-opacity": 0.4, "border-style": "dashed", "border-color": "#3a4256" } },
-          { selector: "node:selected", style: { "border-color": "#e9c46a", "border-width": 3, "width": 24, "height": 24 } },
+          { selector: "node:selected", style: { "border-color": "#e9c46a", "border-width": 5 } },
           { selector: "edge", style: {
               "width": 1.2, "line-color": "#2a3346", "curve-style": "bezier",
               "target-arrow-color": "#2a3346", "target-arrow-shape": "triangle", "arrow-scale": 0.7,
@@ -297,8 +306,26 @@ function hub() {
           { selector: "node.dim", style: { "opacity": 0.18 } },
           { selector: "edge.dim", style: { "opacity": 0.06 } },
         ],
-        layout: { name: "cose", animate: false, padding: 40, nodeRepulsion: 9000, idealEdgeLength: 90, gravity: 0.3 },
+        layout: { name: "cose", animate: false, padding: 24, nodeRepulsion: 90000, idealEdgeLength: 260, gravity: 0.5, componentSpacing: 80 },
       });
+
+      const cy = this._cy;
+      const nameNodes = () => {
+        const zoom = cy.zoom(), taken = [];
+        cy.batch(() => {
+          cy.nodes().removeClass("named").style({ "font-size": 12 / zoom, "text-outline-width": 2.5 / zoom, "text-margin-y": 4 / zoom });
+          cy.nodes().sort((a, b) => b.data("links") - a.data("links")).forEach((n) => {
+            const at = n.renderedPosition(), half = String(n.data("label")).length * 3.4 + 6;
+            const top = at.y + (n.height() * zoom) / 2;
+            const box = [at.x - half, top, at.x + half, top + 20];
+            if (taken.some((t) => box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1])) return;
+            taken.push(box); n.addClass("named");
+          });
+        });
+      };
+      let naming = 0;
+      cy.on("zoom", () => { clearTimeout(naming); naming = setTimeout(() => this._cy === cy && nameNodes(), 120); });
+      nameNodes();
 
       // click a real note node → open it; hover → highlight neighborhood
       this._cy.on("tap", "node", (ev) => {
@@ -324,7 +351,7 @@ function hub() {
     },
     renderCharts() {
       if (!this.hasECharts) return;
-      const grid = { left: 48, right: 24, top: 24, bottom: 36 };
+      const grid = { left: 52, right: 44, top: 40, bottom: 36 };
       const axisCommon = {
         axisLine: { lineStyle: { color: "#2a3346" } },
         axisLabel: { color: "#8b95ab", fontSize: 11 },
@@ -334,7 +361,7 @@ function hub() {
       const series = [];
       const mk = (key, name, color) => {
         const rows = (this.metrics[key] || []).map((r) => [r.ts, r.value]);
-        return { name, type: "line", smooth: true, showSymbol: rows.length < 12, data: rows,
+        return { name, type: "line", smooth: true, yAxisIndex: key === "chunks" ? 0 : 1, showSymbol: rows.length < 12, data: rows,
           lineStyle: { width: 2, color }, itemStyle: { color },
           areaStyle: { color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1,
             colorStops: [{ offset: 0, color: color + "44" }, { offset: 1, color: color + "00" }] } } };
@@ -347,7 +374,7 @@ function hub() {
         backgroundColor: "transparent",
         tooltip: { trigger: "axis", backgroundColor: "#141925", borderColor: "#222a3a", textStyle: { color: "#f3f5fa" } },
         legend: { textStyle: { color: "#8b95ab" }, top: 0, right: 0, icon: "roundRect" },
-        grid, xAxis: { type: "time", ...axisCommon }, yAxis: { type: "value", ...axisCommon }, series,
+        grid, xAxis: { type: "time", ...axisCommon }, yAxis: [{ type: "value", ...axisCommon }, { type: "value", ...axisCommon, splitLine: { show: false } }], series,
       });
 
       // embedding coverage gauge-ish bar (embedded vs total)
@@ -355,7 +382,7 @@ function hub() {
       this._chart("chart-embed", {
         backgroundColor: "transparent",
         tooltip: { trigger: "axis", backgroundColor: "#141925", borderColor: "#222a3a", textStyle: { color: "#f3f5fa" } },
-        grid: { left: 90, right: 24, top: 12, bottom: 24 },
+        grid: { left: 90, right: 72, top: 12, bottom: 24 },
         xAxis: { type: "value", max: total || 1, ...axisCommon },
         yAxis: { type: "category", data: ["embedded", "indexed"], ...axisCommon },
         series: [{
@@ -410,7 +437,7 @@ function hub() {
 
     /* =================== promotions =================== */
     async loadPromotions() {
-      try { const d = await API("/api/promotions"); this.promotions = (d.promotions || []).map((p) => ({ ...p, _busy: false })); }
+      try { const d = await API("/api/promotions?status=pending"); this.promotions = (d.promotions || []).map((p) => ({ ...p, _busy: false })); }
       catch (e) { this.toast("could not load promotions", "err"); }
     },
     supportLabel(p) {

@@ -242,7 +242,7 @@
       <section class="section" x-show="view==='graph'">
         <div class="graph-wrap">
           <div class="graph-toolbar">
-            <div class="section-title" style="margin:0;flex:1"><h2>Knowledge Graph</h2><span class="count" x-text="graph.nodes ? graph.nodes.length+' nodes · '+graph.edges.length+' links' : ''"></span></div>
+            <div class="section-title" style="margin:0;flex:1"><h2>Knowledge Graph</h2><span class="count" x-text="graph.nodes ? (graphShown||graph.nodes.length)+' linked notes · '+graph.edges.length+' links' : ''"></span></div>
             <template x-for="t in graphTypes" :key="t">
               <button class="filter-chip" :class="{on: graphFilter.includes(t)}" @click="toggleGraphType(t)" x-text="t"></button>
             </template>
@@ -308,10 +308,10 @@
                     <td class="num" x-text="shortTime(inj.ts)"></td>
                     <td><span class="hook-tag" :class="inj.hook" x-text="inj.hook"></span></td>
                     <td><div class="excerpt" :title="inj.prompt_excerpt" x-text="inj.prompt_excerpt || '—'"></div></td>
-                    <td class="num" x-text="inj.n_recalled"></td>
-                    <td class="num" x-text="inj.n_facts"></td>
-                    <td class="num" x-text="fmt(inj.chars)"></td>
-                    <td class="num" x-text="inj.latency_ms!=null ? inj.latency_ms+'ms' : '—'"></td>
+                    <td class="num" data-k="recalls" x-text="inj.n_recalled"></td>
+                    <td class="num" data-k="notes" x-text="inj.n_facts"></td>
+                    <td class="num" data-k="chars" x-text="fmt(inj.chars)"></td>
+                    <td class="num" data-k="latency" x-text="inj.latency_ms!=null ? inj.latency_ms+'ms' : '—'"></td>
                   </tr>
                 </template>
               </tbody>
@@ -359,11 +359,11 @@
 
         <div class="killbox" :class="{armed: stats.killswitch}">
           <div class="kt">
-            <b x-text="stats.killswitch ? 'Memory is DISABLED' : 'Memory is active'"></b>
-            <span>Kill switch toggles the DISABLED sentinel — both recall & unify hooks no-op instantly.</span>
+            <b x-text="stats.killswitch ? 'Memory is off' : 'Memory is on'"></b>
+            <span>Turn it off and no session is given notes, at once and until you turn it back on.</span>
           </div>
-          <label class="switch danger">
-            <input type="checkbox" :checked="stats.killswitch" @change="toggleKill($event.target.checked)" />
+          <label class="switch" aria-label="Memory on or off">
+            <input type="checkbox" :checked="!stats.killswitch" @change="toggleKill(!$event.target.checked)" />
             <span class="track"></span>
           </label>
         </div>
