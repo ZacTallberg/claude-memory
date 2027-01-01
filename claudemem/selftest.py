@@ -912,6 +912,15 @@ def run_selftest(verbose: bool = True) -> bool:
         return ok, "one-off assistant rejected; recurring assistant/user correction retained"
     ctx.check("promotion signal floor rejects one-off assistant narration", c_promotion_signal_floor)
 
+    def c_summary_is_not_the_user():
+        from .transcripts import _record_units
+        said = {"type": "user", "sessionId": "s", "message": {"role": "user", "content": "Always use the blue one."}}
+        roles = [_record_units({**said, **extra}, cfg, 0)[0][0].role
+                 for extra in ({}, {"isCompactSummary": True})]
+        assert roles == ["user", "summary"], roles
+        return True
+    ctx.check("a compaction summary is not indexed as the user's words", c_summary_is_not_the_user)
+
     # -- strip_injected_blocks removes a <recalled-memory> block ------------
     def c_strip():
         from .text import strip_injected_blocks

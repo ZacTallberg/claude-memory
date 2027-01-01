@@ -94,8 +94,10 @@ the file sees it first. Both reindex the notes afterwards.
 
 ## Consolidation
 
-`mem consolidate` mines durable candidate memories from transcripts. The indexer may run the same
-bounded scan at most once per configured interval. It creates review candidates only; it never
+`mem consolidate` mines durable candidate memories from transcripts. It runs only
+when asked: of 59 candidates drafted automatically up to 2027-01-01, one was worth keeping, and
+notes worth having are written directly. Setting `consolidation.auto_after_index` brings the
+automatic scan back, at most once per configured interval. It creates review candidates only; it never
 silently promotes generated text into authoritative notes. Decisions, verified outcomes, explicit
 user corrections, and recurring lessons receive stronger evidence than generic progress narration.
 

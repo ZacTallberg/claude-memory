@@ -62,7 +62,8 @@ def _record_units(rec: dict, cfg: Config, ordinal_start: int) -> tuple[list[Unit
         return [], ordinal_start
 
     msg = rec.get("message") or {}
-    role = msg.get("role") or rec.get("type")
+    # A compaction summary is logged as a user message, but the user did not write it.
+    role = "summary" if rec.get("isCompactSummary") else msg.get("role") or rec.get("type")
     session_id = rec.get("sessionId")
     cwd = rec.get("cwd")
     ts = _parse_ts(rec.get("timestamp"))

@@ -25,6 +25,9 @@
 - Dashboard: a menu on phones (there was none), charts that draw at once (they were sent one point a
   minute for months), a readable graph, the true number of pending candidates, and a memory switch
   that is on when memory is on.
+- Notes are no longer guessed from cue phrases after each session: one of 59 was worth keeping.
+  `mem promote` still runs the scan by hand.
+- A compaction summary is indexed as a summary, not as something the user said.
 - The notice about project-scoped notes appears only when a note was really withheld.
 
 - Recall no longer derives staleness labels on the prompt path. The index pass fills them in on rows

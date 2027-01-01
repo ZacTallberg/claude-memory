@@ -242,7 +242,7 @@ _DEFAULTS: dict = {
                  "hot_path": False, "candidates": 30, "threads": 4},
     "contextual": {"enabled": True, "model": "claude-haiku-4-5", "enrich_notes": True,
                    "enrich_transcripts": False, "max_doc_chars": 60000},
-    "consolidation": {"enabled": True, "auto_after_index": True,
+    "consolidation": {"enabled": True, "auto_after_index": False,
                       "min_interval_hours": 24.0, "candidate_cap": 15},
     "recall": {"top_k": 6, "bm25_k": 40, "vector_k": 40, "rrf_k": 60, "min_terms": 3,
                "max_chars": 8000, "recency_half_life_days": 45.0, "snippet_chars": 600,

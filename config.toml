@@ -63,7 +63,7 @@ max_doc_chars = 60000
 # Background, review-first formation of typed semantic/episodic/procedural memories. This runs
 # only after indexing, at most daily; it never executes on a prompt and never auto-accepts a note.
 enabled = true
-auto_after_index = true
+auto_after_index = false
 min_interval_hours = 24
 candidate_cap = 15
 

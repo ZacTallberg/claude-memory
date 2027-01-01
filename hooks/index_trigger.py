@@ -22,7 +22,7 @@ def main() -> None:
     # Keep indexing inside the singleton warm process so a session ending cannot load a second
     # ONNX model and contend with prompt recall. The endpoint is non-blocking and deduplicates
     # overlapping requests. Retain the detached CLI path only as disaster recovery.
-    warm = call_server("/api/index", {"full": False, "promote": True,
+    warm = call_server("/api/index", {"full": False, "promote": False,
                                       "reason": ev.get("hook_event_name") or "lifecycle"},
                        timeout=2.0)
     if warm is not None:
@@ -32,7 +32,7 @@ def main() -> None:
     if os.name == "nt":
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
-        [sys.executable, "-m", "claudemem", "index", "--promote"],
+        [sys.executable, "-m", "claudemem", "index"],
         cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
 
